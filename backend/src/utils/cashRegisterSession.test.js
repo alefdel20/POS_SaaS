@@ -3,7 +3,29 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { canCreateManualCut, parseCloseCashRegisterPayload } = require("../services/dailyCutService");
+const { canCreateManualCut, parseCloseCashRegisterPayload, parseHistoryPaging, historyOnlyOwnSessions } = require("../services/dailyCutService");
+
+test("historial: limit 30 y offset 0 por defecto; limit maximo 100", () => {
+  assert.deepEqual(parseHistoryPaging(), { limit: 30, offset: 0 });
+  assert.deepEqual(parseHistoryPaging({}), { limit: 30, offset: 0 });
+  assert.deepEqual(parseHistoryPaging({ limit: "10", offset: "20" }), { limit: 10, offset: 20 });
+  assert.deepEqual(parseHistoryPaging({ limit: "500" }), { limit: 100, offset: 0 });
+  assert.deepEqual(parseHistoryPaging({ limit: "100" }), { limit: 100, offset: 0 });
+});
+
+test("historial: limit u offset invalidos vuelven al valor por defecto", () => {
+  for (const limit of ["0", "-5", "abc", "", null]) {
+    assert.equal(parseHistoryPaging({ limit }).limit, 30, String(limit));
+  }
+  for (const offset of ["-1", "abc", "", null]) {
+    assert.equal(parseHistoryPaging({ offset }).offset, 0, String(offset));
+  }
+});
+
+test("historial: solo el cajero (y su alias) queda limitado a sus propias sesiones", () => {
+  for (const role of ["cajero", "cashier"]) assert.equal(historyOnlyOwnSessions(role), true, role);
+  for (const role of ["superusuario", "superadmin", "admin", "gerente"]) assert.equal(historyOnlyOwnSessions(role), false, role);
+});
 
 test("corte manual: superusuario, admin, gerente y cajero (y sus alias) pueden; el resto no", () => {
   for (const role of ["superusuario", "superadmin", "admin", "gerente", "cajero", "cashier"]) {

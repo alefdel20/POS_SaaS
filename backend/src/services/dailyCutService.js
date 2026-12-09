@@ -812,6 +812,81 @@ async function getCurrentSession(actor) {
   return session ? sessionSummary(session) : null;
 }
 
+const HISTORY_DEFAULT_LIMIT = 30;
+const HISTORY_MAX_LIMIT = 100;
+
+// limit 1..100 (default 30), offset >= 0 (default 0). Bad values fall back to defaults.
+function parseHistoryPaging(query = {}) {
+  const limit = Number.parseInt(query?.limit, 10);
+  const offset = Number.parseInt(query?.offset, 10);
+  return {
+    limit: Number.isFinite(limit) && limit > 0 ? Math.min(limit, HISTORY_MAX_LIMIT) : HISTORY_DEFAULT_LIMIT,
+    offset: Number.isFinite(offset) && offset > 0 ? offset : 0
+  };
+}
+
+// Cajero only sees the sessions it opened; superusuario, admin and gerente see the whole scope.
+function historyOnlyOwnSessions(role) {
+  return normalizeRole(role) === "cajero";
+}
+
+const toIso = (value) => (value ? new Date(value).toISOString() : null);
+
+async function listCashRegisterSessions(query = {}, actor) {
+  const businessId = requireActorBusinessId(actor);
+  const { limit, offset } = parseHistoryPaging(query);
+  const branchId = toBranchId(actor.branch_id);
+
+  const conditions = ["crs.business_id = $1"];
+  const values = [businessId];
+  const add = (sql, value) => {
+    values.push(value);
+    conditions.push(sql.replace("?", `$${values.length}`));
+  };
+  if (branchId) add("(crs.branch_id = ? OR crs.branch_id IS NULL)", branchId);
+  if (historyOnlyOwnSessions(actor.role)) add("crs.opened_by = ?", actor.id);
+  // from/to are CDMX calendar days: [from 00:00, to + 1 day 00:00) in America/Mexico_City.
+  if (query.from) add("crs.opened_at >= (?::date)::timestamp AT TIME ZONE 'America/Mexico_City'", query.from);
+  if (query.to) add("crs.opened_at < ((?::date) + 1)::timestamp AT TIME ZONE 'America/Mexico_City'", query.to);
+  values.push(limit + 1, offset);
+
+  const { rows } = await pool.query(
+    `SELECT crs.id, crs.status, crs.branch_id, crs.opening_amount, crs.closing_amount,
+            crs.opened_at, crs.closed_at, crs.notes,
+            opener.full_name AS opened_by_name,
+            closer.full_name AS closed_by_name,
+            FLOOR(EXTRACT(EPOCH FROM (COALESCE(crs.closed_at, NOW()) - crs.opened_at)) / 60)::int AS duration_minutes,
+            (crs.status = 'open' AND crs.opened_at < NOW() - INTERVAL '24 hours') AS is_stale
+     FROM cash_register_sessions crs
+     LEFT JOIN users opener ON opener.id = crs.opened_by
+     LEFT JOIN users closer ON closer.id = crs.closed_by
+     WHERE ${conditions.join(" AND ")}
+     ORDER BY crs.opened_at DESC, crs.id DESC
+     LIMIT $${values.length - 1} OFFSET $${values.length}`,
+    values
+  );
+
+  return {
+    items: rows.slice(0, limit).map((row) => ({
+      session_id: Number(row.id),
+      status: row.status,
+      branch_id: row.branch_id === null ? null : Number(row.branch_id),
+      opening_amount: Number(row.opening_amount),
+      closing_amount: row.closing_amount === null ? null : Number(row.closing_amount),
+      opened_at: toIso(row.opened_at),
+      closed_at: toIso(row.closed_at),
+      opened_by_name: row.opened_by_name || "",
+      closed_by_name: row.closed_by_name || null,
+      notes: row.notes || null,
+      duration_minutes: Number(row.duration_minutes),
+      is_stale: row.is_stale === true
+    })),
+    limit,
+    offset,
+    has_more: rows.length > limit
+  };
+}
+
 module.exports = {
   recomputeDailyCut,
   listDailyCuts,
@@ -823,6 +898,9 @@ module.exports = {
   openCashRegister,
   closeCashRegister,
   getCurrentSession,
+  listCashRegisterSessions,
   canCreateManualCut,
-  parseCloseCashRegisterPayload
+  parseCloseCashRegisterPayload,
+  parseHistoryPaging,
+  historyOnlyOwnSessions
 };

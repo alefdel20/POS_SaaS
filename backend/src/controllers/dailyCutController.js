@@ -22,6 +22,16 @@ const exportValidation = [
   validateRequest
 ];
 
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+const cashRegisterHistoryValidation = [
+  query("limit").optional().isInt({ min: 1 }),
+  query("offset").optional().isInt({ min: 0 }),
+  query("from").optional().matches(DATE_ONLY).bail().isISO8601({ strict: true }),
+  query("to").optional().matches(DATE_ONLY).bail().isISO8601({ strict: true }),
+  validateRequest
+];
+
 const manualCutValidation = [
   body("cut_date").optional({ values: "falsy" }).isISO8601(),
   body("notes").optional({ values: "falsy" }).trim(),
@@ -82,6 +92,10 @@ const closeCashRegister = asyncHandler(async (req, res) => {
   res.json(await dailyCutService.closeCashRegister(req.body, req.user));
 });
 
+const listCashRegisterSessions = asyncHandler(async (req, res) => {
+  res.json(await dailyCutService.listCashRegisterSessions(req.query, req.user));
+});
+
 const getCurrentSession = asyncHandler(async (req, res) => {
   const result = await dailyCutService.getCurrentSession(req.user);
   res.json(result);
@@ -101,5 +115,7 @@ module.exports = {
   openCashRegisterValidation,
   openCashRegister,
   closeCashRegister,
+  cashRegisterHistoryValidation,
+  listCashRegisterSessions,
   getCurrentSession
 };

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useAuth } from "../context/AuthContext";
 import type { DailyCut, ManualCut, User } from "../types";
 import { currency, dateLabel, shortDate } from "../utils/format";
@@ -35,6 +36,177 @@ function formatSessionTime(openedAt: string) {
 // Opened on an earlier CDMX calendar day (YYYY-MM-DD strings compare in order).
 function isStaleSession(openedAt: string) {
   return getMexicoCityDateInputValue(sessionDate(openedAt)) < getMexicoCityDateInputValue();
+}
+
+type CashSessionHistoryItem = {
+  session_id: number;
+  status: "open" | "closed";
+  branch_id: number | null;
+  opening_amount: number;
+  closing_amount: number | null;
+  opened_at: string;
+  closed_at: string | null;
+  opened_by_name: string;
+  closed_by_name: string | null;
+  notes: string | null;
+  duration_minutes: number;
+  is_stale: boolean;
+};
+type CashSessionHistoryPage = { items: CashSessionHistoryItem[]; limit: number; offset: number; has_more: boolean };
+
+const CASH_HISTORY_PAGE_SIZE = 30;
+
+// "45 min", "5 h 12 min", "2 d 3 h".
+function formatSessionDuration(totalMinutes: number) {
+  const minutes = Math.max(0, Math.floor(Number(totalMinutes) || 0));
+  if (minutes < 60) return `${minutes} min`;
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  if (days > 0) return hours ? `${days} d ${hours} h` : `${days} d`;
+  const rest = minutes % 60;
+  return rest ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
+function formatSessionDateTime(iso: string) {
+  return `${formatMexicoCityDate(sessionDate(iso))} ${formatSessionTime(iso)}`;
+}
+
+function CashSessionStatusBadge({ item }: { item: CashSessionHistoryItem }) {
+  if (item.is_stale) return <span className="pill badge-preparing">Sin cerrar</span>;
+  if (item.status === "open") return <span className="pill success">Abierta</span>;
+  return <span className="pill badge-served">Cerrada</span>;
+}
+
+// Collapsed by default; loads on first expand. refreshKey (the current session id)
+// changes after opening or closing a register, which reloads the first page.
+function CashRegisterHistoryCard({ token, refreshKey }: { token: string | null; refreshKey: number }) {
+  const isMobile = useMediaQuery("(max-width: 640px)");
+  const [expanded, setExpanded] = useState(false);
+  const [items, setItems] = useState<CashSessionHistoryItem[] | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const loadedKeyRef = useRef<number | null>(null);
+
+  async function loadPage(offset: number) {
+    if (!token) return;
+    try {
+      setLoading(true);
+      setError("");
+      const page = await apiRequest<CashSessionHistoryPage>(
+        `/daily-cuts/cash-register/history?limit=${CASH_HISTORY_PAGE_SIZE}&offset=${offset}`,
+        { token }
+      );
+      setItems((previous) => (offset === 0 ? page.items : [...(previous || []), ...page.items]));
+      setHasMore(page.has_more);
+    } catch {
+      setError("No fue posible cargar el historial de cajas.");
+      // Failed first page: collapsing and expanding again retries it.
+      if (offset === 0) loadedKeyRef.current = null;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!expanded || loadedKeyRef.current === refreshKey) return;
+    loadedKeyRef.current = refreshKey;
+    loadPage(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expanded, refreshKey, token]);
+
+  const duration = (item: CashSessionHistoryItem) =>
+    item.status === "open" ? `abierta hace ${formatSessionDuration(item.duration_minutes)}` : formatSessionDuration(item.duration_minutes);
+  const notesLine = (item: CashSessionHistoryItem) =>
+    item.notes ? <span className="muted" style={{ display: "block", fontSize: "0.78rem", whiteSpace: "pre-line", overflowWrap: "anywhere" }}>{item.notes}</span> : null;
+
+  return (
+    <div className="info-card" style={{ marginTop: "1rem" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "0.75rem" }}>
+        <h3 style={{ margin: 0 }}>Historial de cajas</h3>
+        <button
+          aria-controls="cash-register-history"
+          aria-expanded={expanded}
+          className="button ghost"
+          onClick={() => setExpanded((value) => !value)}
+          type="button"
+        >
+          {expanded ? "Ocultar" : "Ver historial"}
+        </button>
+      </div>
+
+      {expanded ? (
+        <div id="cash-register-history" style={{ marginTop: "1rem", display: "grid", gap: "0.75rem" }}>
+          {error ? <p className="error-text" role="alert" style={{ margin: 0 }}>{error}</p> : null}
+          {items === null && loading ? <p className="muted" style={{ margin: 0 }}>Cargando...</p> : null}
+          {items !== null && items.length === 0 && !error ? <p className="muted" style={{ margin: 0 }}>Aún no hay cajas registradas</p> : null}
+
+          {items && items.length > 0 ? (
+            isMobile ? (
+              <div style={{ display: "grid", gap: "0.75rem" }}>
+                {items.map((item) => (
+                  <div className="stat-card" key={item.session_id} style={{ display: "grid", gap: "0.35rem", overflowWrap: "anywhere" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem" }}>
+                      <strong>{formatSessionDateTime(item.opened_at)}</strong>
+                      <CashSessionStatusBadge item={item} />
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "0.25rem 0.75rem", fontSize: "0.9rem" }}>
+                      <span className="muted">Abrió</span><span>{item.opened_by_name || "—"}</span>
+                      <span className="muted">Fondo inicial</span><span>{currency(item.opening_amount)}</span>
+                      <span className="muted">Cierre</span><span>{item.closed_at ? formatSessionDateTime(item.closed_at) : "—"}</span>
+                      <span className="muted">Cerró</span><span>{item.closed_by_name || "—"}</span>
+                      <span className="muted">Efectivo contado</span><span>{item.closing_amount === null ? "—" : currency(item.closing_amount)}</span>
+                      <span className="muted">Duración</span><span>{duration(item)}</span>
+                    </div>
+                    {notesLine(item)}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Apertura</th>
+                      <th>Abrió</th>
+                      <th>Fondo inicial</th>
+                      <th>Cierre</th>
+                      <th>Cerró</th>
+                      <th>Efectivo contado</th>
+                      <th>Duración</th>
+                      <th>Estado</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((item) => (
+                      <tr key={item.session_id}>
+                        <td>{formatSessionDateTime(item.opened_at)}{notesLine(item)}</td>
+                        <td>{item.opened_by_name || "—"}</td>
+                        <td>{currency(item.opening_amount)}</td>
+                        <td>{item.closed_at ? formatSessionDateTime(item.closed_at) : "—"}</td>
+                        <td>{item.closed_by_name || "—"}</td>
+                        <td>{item.closing_amount === null ? "—" : currency(item.closing_amount)}</td>
+                        <td>{duration(item)}</td>
+                        <td><CashSessionStatusBadge item={item} /></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : null}
+
+          {items && hasMore ? (
+            <div className="inline-actions">
+              <button className="button ghost" disabled={loading} onClick={() => loadPage(items.length)} type="button">
+                {loading ? "Cargando..." : "Ver más"}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function cashRegisterErrorMessage(error: unknown, fallback: string) {
@@ -492,6 +664,9 @@ export function DailyCutPage() {
             <div className="stat-card"><span className="stat-label">Margen</span><strong className="stat-value">{today ? `${Number(today.gross_margin || 0).toFixed(2)}%` : "—"}</strong></div>
           </div>
         </div>
+
+        {/* ── Historial de cajas ── */}
+        <CashRegisterHistoryCard refreshKey={cashSession?.session_id ?? 0} token={token} />
 
         {/* ── Gráficas de rendimiento ── */}
         {!hasSalesReports ? (
