@@ -26,7 +26,8 @@ router.put(
   controller.updateAlertHours
 );
 
-router.patch("/plan", requireRole(["superadmin", "admin"]), controller.changePlan);
+// Changes plan_name/amount without charging: superusuario only (admins pay through /upgrade).
+router.patch("/plan", requireRole(["superusuario", "superadmin"]), controller.changePlan);
 
 router.post("/upgrade", requireRole(["superadmin", "admin"]), controller.upgradePlan);
 

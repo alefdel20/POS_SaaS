@@ -11,7 +11,7 @@ const {
   registerBusinessSubscriptionPayment
 } = require("./businessSubscriptionService");
 const { loadStampsForBusiness, listStampMovementsForBusiness } = require("./stampService");
-const { seedInitialCatalogForBusiness } = require("./initialCatalogSeedService");
+const { seedInitialCatalogInSavepoint } = require("./initialCatalogSeedService");
 const { sendTrialWelcomeEmail } = require("./emailService");
 
 function slugify(value) {
@@ -214,9 +214,9 @@ async function createBusiness(payload, actor) {
       ) VALUES ($1, $2, $3, $4, 'soporte', $5, $6, TRUE, TRUE, NOW())`,
       [`soporte_${business.slug}`, `soporte+${business.slug}@ankode.local`, `Soporte ${business.name}`, crypto.randomBytes(16).toString("hex"), business.pos_type, business.id]
     );
-    await seedInitialCatalogForBusiness(client, business).catch((seedError) => {
-      console.error("[INITIAL-CATALOG-SEED] Failed to seed new business", business.id, seedError);
-    });
+    // In a savepoint: a seed SQL error no longer aborts the transaction (and silently
+    // turns the COMMIT into a ROLLBACK while the API answers success).
+    await seedInitialCatalogInSavepoint(client, business);
     await client.query("COMMIT");
     return {
       ...business,

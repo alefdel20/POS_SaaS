@@ -10,7 +10,6 @@ const ApiError = require("../utils/ApiError");
 function getBaseUrl() {
   console.log("[OPENPAY-ENV] OPENPAY_SANDBOX:", process.env.OPENPAY_SANDBOX);
   console.log("[OPENPAY-ENV] OPENPAY_MERCHANT_ID:", process.env.OPENPAY_MERCHANT_ID);
-  console.log("[OPENPAY-ENV] OPENPAY_PRIVATE_KEY prefix:", (process.env.OPENPAY_PRIVATE_KEY || "").slice(0, 10));
   const isSandbox = process.env.OPENPAY_SANDBOX === "true";
   const merchantId = process.env.OPENPAY_MERCHANT_ID || "";
   const host = isSandbox
@@ -180,6 +179,74 @@ async function getCharge(chargeId) {
   return openpayRequest("GET", `/charges/${encodeURIComponent(chargeId)}`);
 }
 
+// openpayRequest has no timeout of its own; a hung call must not hang the webhook.
+const VERIFY_CHARGE_TIMEOUT_MS = 10000;
+
+// Webhook check: the charge as Openpay has it (never as the payload claims).
+// Returns null when Openpay answers 404. Throws { transient: true } on timeout,
+// network, 5xx or auth errors (401/403: our credentials, not the charge), so the
+// caller can answer non-2xx and let Openpay retry.
+// customerId (optional, from our DB, never from the payload): subscription charges are
+// customer-level in Openpay; if the merchant-level lookup 404s, retry under that customer.
+async function fetchChargeForVerification(chargeId, customerId) {
+  try {
+    return { charge: await getCharge(chargeId), viaCustomer: false };
+  } catch (error) {
+    if (Number(error?.statusCode) !== 404 || !customerId) throw error;
+    const charge = await openpayRequest(
+      "GET",
+      `/customers/${encodeURIComponent(customerId)}/charges/${encodeURIComponent(chargeId)}`
+    );
+    return { charge, viaCustomer: true };
+  }
+}
+
+async function verifyCharge(chargeId, { customerId = null } = {}) {
+  let timer;
+  try {
+    const { charge, viaCustomer } = await Promise.race([
+      fetchChargeForVerification(chargeId, customerId),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new ApiError(504, "OpenPay verify timeout")), VERIFY_CHARGE_TIMEOUT_MS);
+      })
+    ]);
+    return {
+      id: charge?.id ? String(charge.id) : null,
+      status: charge?.status ? String(charge.status) : null,
+      amount: charge?.amount === undefined || charge?.amount === null ? null : Number(charge.amount),
+      currency: charge?.currency ? String(charge.currency) : null,
+      // Found under /customers/{customerId}: it belongs to that customer even if the body omits customer_id.
+      customerId: charge?.customer_id ? String(charge.customer_id) : (viaCustomer && charge?.id ? String(customerId) : null)
+    };
+  } catch (error) {
+    const status = Number(error?.statusCode || 0);
+    if (status === 404) return null;
+    if (status >= 500 || status === 401 || status === 403 || !status) {
+      throw Object.assign(new Error(`OpenPay verify failed (${status || "network"})`), { transient: true });
+    }
+    // Any other 4xx: Openpay definitively rejected the lookup.
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Pure decision for a charge.succeeded webhook. charge: verifyCharge() result.
+// expectedAmount null/undefined = not checked (no reliable expected amount).
+function evaluateChargeVerification(charge, { expectedCustomerId, expectedAmount } = {}) {
+  if (!charge || !charge.id) return { ok: false, reason: "charge_not_found" };
+  if (charge.status !== "completed") return { ok: false, reason: "status_not_completed" };
+  if (!expectedCustomerId) return { ok: false, reason: "missing_expected_customer" };
+  if (charge.customerId !== String(expectedCustomerId)) return { ok: false, reason: "customer_mismatch" };
+  if (expectedAmount !== undefined && expectedAmount !== null) {
+    const expected = Number(expectedAmount);
+    if (!Number.isFinite(charge.amount) || !Number.isFinite(expected) || Math.abs(charge.amount - expected) >= 0.005) {
+      return { ok: false, reason: "amount_mismatch" };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
 async function createSpeiCharge({ amount, email, name, planName }) {
   console.log('[SPEI-CHARGE-PAYLOAD]', JSON.stringify({ method: 'bank_account', amount, currency: 'MXN', description: planName, customer: { name: name || email, email } }));
   return openpayRequest("POST", "/charges", {
@@ -247,6 +314,8 @@ module.exports = {
   createCardCharge,
   createCharge,
   getCharge,
+  verifyCharge,
+  evaluateChargeVerification,
   createSpeiCharge,
   cancelSubscription,
   getSubscription,

@@ -2,6 +2,9 @@ const pool = require("../db/pool");
 const { normalizePosType } = require("../utils/business");
 const initialCatalogs = require("../data/initialCatalogs.json");
 const { SALE_UNITS } = require("../constants/saleUnits");
+// products.barcode is NOT NULL in production schemas built from infra/postgres/01-schema.sql;
+// same generator as manual product creation (unique per business, checked in this transaction).
+const { generateUniqueBarcode } = require("./productService");
 
 const SEED_VERSION = "2026-04-17-initial-catalog-v1";
 const VARGAS_BUSINESS_ID = 11;
@@ -123,14 +126,16 @@ async function seedVeterinaryConsultationProduct(client, business) {
   );
   if (existingRows.length > 0) return;
 
+  const barcode = await generateUniqueBarcode(businessId, null, client);
   await client.query(
     `INSERT INTO products (
-      name, sku, category, description, price, cost_price, unidad_de_venta,
+      name, sku, barcode, category, description, price, cost_price, unidad_de_venta,
       stock, stock_minimo, stock_maximo, status, catalog_type, is_active, business_id
-    ) VALUES ($1, $2, $3, $4, 0, 0, $5, $6, 0, 0, 'activo', NULL, TRUE, $7)`,
+    ) VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $7, 0, 0, 'activo', NULL, TRUE, $8)`,
     [
       "Consulta veterinaria",
       VETERINARY_CONSULTATION_SKU,
+      barcode,
       "Servicios",
       "",
       "pieza",
@@ -208,9 +213,11 @@ async function seedInitialCatalogForBusiness(client, business) {
       continue;
     }
 
+    const barcode = await generateUniqueBarcode(businessId, null, client);
     await client.query(
       `INSERT INTO products (
         name,
+        barcode,
         category,
         description,
         price,
@@ -222,9 +229,10 @@ async function seedInitialCatalogForBusiness(client, business) {
         status,
         is_active,
         business_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 0, 'activo', TRUE, $7)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, 0, 'activo', TRUE, $8)`,
       [
         productName,
+        barcode,
         String(item?.category || "General").trim() || "General",
         "",
         normalizeMoney(item?.price),
@@ -246,6 +254,22 @@ async function seedInitialCatalogForBusiness(client, business) {
   });
 
   return { businessId, businessName, insertedCount, skippedExistingCount, catalogKey, skippedReason: null };
+}
+
+// Seed inside a caller's transaction without risking it: a seed error rolls back only
+// the savepoint (no initial_catalog_seed_runs row, so the startup seed retries it later)
+// and returns null; the caller's business stays intact.
+async function seedInitialCatalogInSavepoint(client, business, logPrefix = "[INITIAL-CATALOG-SEED]") {
+  await client.query("SAVEPOINT initial_catalog_seed");
+  try {
+    const result = await seedInitialCatalogForBusiness(client, business);
+    await client.query("RELEASE SAVEPOINT initial_catalog_seed");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK TO SAVEPOINT initial_catalog_seed");
+    console.error(`${logPrefix} Initial catalog seed failed for business ${business?.id}: ${error.message}`);
+    return null;
+  }
 }
 
 async function seedInitialCatalogsForExistingBusinesses() {
@@ -292,5 +316,6 @@ async function seedInitialCatalogsForExistingBusinesses() {
 module.exports = {
   POS_TYPES_WITH_GUIDED_BUNDLE,
   seedInitialCatalogForBusiness,
+  seedInitialCatalogInSavepoint,
   seedInitialCatalogsForExistingBusinesses
 };

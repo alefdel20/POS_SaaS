@@ -6,7 +6,10 @@ const validateRequest = require("../middleware/validateRequest");
 const ApiError = require("../utils/ApiError");
 const pool = require("../db/pool");
 const { saveAuditLog } = require("../services/auditLogService");
-const { registerBusinessSubscriptionPayment } = require("../services/businessSubscriptionService");
+const { registerBusinessSubscriptionPayment, resolveCheckoutPlan } = require("../services/businessSubscriptionService");
+const { resolveBusinessClassification } = require("../utils/business");
+const { requireAuth } = require("../middleware/authMiddleware");
+const { normalizeRole } = require("../utils/roles");
 const openPayService = require("../services/openPayService");
 const { getMexicoCityDate } = require("../utils/timezone");
 const {
@@ -15,7 +18,7 @@ const {
   markOnboardingFailed,
   getPendingOnboarding
 } = require("../services/paymentProvisioningService");
-const { sendWelcomeEmail, sendPaymentConfirmationEmail, sendSpeiInstructionsEmail, sendCancellationEmail, sendReactivationEmail } = require("../services/emailService");
+const { sendWelcomeEmail, sendPaymentConfirmationEmail, sendCancellationEmail, sendReactivationEmail } = require("../services/emailService");
 
 // URL for the n8n workflow that sends the welcome email after a business is provisioned.
 // Override per environment via N8N_WELCOME_EMAIL_URL.
@@ -233,7 +236,38 @@ async function insertPaymentHistory(client, {
 // All failures are logged and swallowed — the 200 response is always sent.
 // ---------------------------------------------------------------------------
 
+// Optional HTTP Basic auth on POST /openpay/webhook: enforced only when both
+// env vars are set (configure the same pair in the Openpay webhook settings).
+const WEBHOOK_BASIC_USER = process.env.OPENPAY_WEBHOOK_USER || "";
+const WEBHOOK_BASIC_PASSWORD = process.env.OPENPAY_WEBHOOK_PASSWORD || "";
+const WEBHOOK_BASIC_AUTH_ENABLED = Boolean(WEBHOOK_BASIC_USER && WEBHOOK_BASIC_PASSWORD);
+if (!WEBHOOK_BASIC_AUTH_ENABLED) {
+  console.warn("[OPENPAY-WEBHOOK] OPENPAY_WEBHOOK_USER/OPENPAY_WEBHOOK_PASSWORD not set: webhook Basic auth is disabled");
+}
+
+// Hashing first gives equal-length buffers, so timingSafeEqual never throws on length.
+function safeEqual(a, b) {
+  const hash = (value) => crypto.createHash("sha256").update(String(value)).digest();
+  return crypto.timingSafeEqual(hash(a), hash(b));
+}
+
+function hasValidWebhookBasicAuth(header) {
+  const match = /^Basic\s+(.+)$/i.exec(String(header || ""));
+  if (!match) return false;
+  const decoded = Buffer.from(match[1], "base64").toString("utf8");
+  const separator = decoded.indexOf(":");
+  if (separator < 0) return false;
+  const userOk = safeEqual(decoded.slice(0, separator), WEBHOOK_BASIC_USER);
+  const passwordOk = safeEqual(decoded.slice(separator + 1), WEBHOOK_BASIC_PASSWORD);
+  return userOk && passwordOk;
+}
+
 const handleWebhook = asyncHandler(async (req, res) => {
+  if (WEBHOOK_BASIC_AUTH_ENABLED && !hasValidWebhookBasicAuth(req.headers.authorization)) {
+    console.warn("[OPENPAY-WEBHOOK] Rejected: missing or invalid Basic credentials");
+    return res.status(401).json({ received: false });
+  }
+
   try {
     const rawSignature = req.headers["x-openpay-signature"];
     const isSignatureValid = openPayService.verifyWebhookSignature(
@@ -425,6 +459,52 @@ const handleWebhook = asyncHandler(async (req, res) => {
       return res.status(200).json({ received: true, warning: "unresolved_business" });
     }
 
+    // Never trust the payload: confirm the charge with Openpay before touching
+    // a pending signup (provisioning) or a business (renewal).
+    if (eventType === "charge.succeeded") {
+      // Every matched target must agree with the real charge. Signup: customer + the amount stored
+      // before charging. Renewal: business_subscriptions.subscription_amount does not track what the
+      // Openpay plan really charges, so only status + customer are checked.
+      const expectations = [];
+      if (pendingOnboarding) {
+        expectations.push({ expectedCustomerId: pendingOnboarding.openpay_customer_id || null, expectedAmount: pendingOnboarding.amount });
+      }
+      if (businessId) {
+        const { rows: subscriptionRows } = await pool.query(
+          `SELECT openpay_customer_id FROM business_subscriptions WHERE business_id = $1 LIMIT 1`,
+          [businessId]
+        );
+        expectations.push({ expectedCustomerId: subscriptionRows[0]?.openpay_customer_id || null, expectedAmount: null });
+      }
+
+      let verifiedCharge = null;
+      if (transaction.id) {
+        try {
+          verifiedCharge = await openPayService.verifyCharge(String(transaction.id), {
+            customerId: expectations[0].expectedCustomerId
+          });
+        } catch (verifyError) {
+          // Transient (timeout, network, 5xx, our credentials): do not process; non-2xx so Openpay
+          // retries later. That Openpay actually retries on non-2xx must be validated in the sandbox.
+          console.error(`[OPENPAY-WEBHOOK] Charge verification unavailable for txn ${transaction.id}: ${verifyError.message}`);
+          return res.status(503).json({ received: false, retry: true });
+        }
+      }
+
+      const failed = expectations
+        .map((expected) => ({ expected, result: openPayService.evaluateChargeVerification(verifiedCharge, expected) }))
+        .find(({ result }) => !result.ok);
+      if (failed) {
+        console.warn(
+          `[OPENPAY-WEBHOOK] charge.succeeded rejected: reason=${failed.result.reason}, txn=${transaction.id || "-"}, ` +
+          `business_id=${businessId || "-"}, order_id=${pendingOnboarding?.order_id || "-"}, ` +
+          `openpay_status=${verifiedCharge?.status || "-"}, openpay_amount=${verifiedCharge?.amount ?? "-"}, ` +
+          `expected_amount=${failed.expected.expectedAmount ?? "-"}`
+        );
+        return res.status(200).json({ received: true, warning: "charge_not_verified" });
+      }
+    }
+
     const transactionId = transaction.id || null;
     const amount = Number(transaction.amount || 0);
     const currency = transaction.currency || "MXN";
@@ -435,6 +515,20 @@ const handleWebhook = asyncHandler(async (req, res) => {
 
     if (eventType === "charge.succeeded") {
       // Step 1 + 2: payment history and subscription advance (existing-business path only)
+      if (businessId && transactionId) {
+        // Replay of an already recorded charge (Openpay retry or resent payload): never advance twice.
+        const { rows: seenRows } = await pool.query(
+          `SELECT 1
+           FROM subscription_payment_history
+           WHERE business_id = $1 AND openpay_transaction_id = $2
+           LIMIT 1`,
+          [businessId, String(transactionId)]
+        );
+        if (seenRows[0]) {
+          console.info(`[OPENPAY-WEBHOOK] charge.succeeded already recorded for business ${businessId}, txn ${transactionId}: skipping`);
+          return res.status(200).json({ received: true });
+        }
+      }
       if (businessId) {
         // Step 1: persist payment history in its own committed transaction
         const historyClient = await pool.connect();
@@ -668,6 +762,49 @@ const verifyWebhook = asyncHandler(async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Checkout decision (pure: no DB, no Openpay). Runs before any side effect.
+// Returns { kind: "signup" | "renewal", plan, businessId } or throws ApiError.
+// Order: SPEI and hardware are rejected, then the plan is resolved from the
+// server catalog (400 unknown/paused, 503 plan id not configured), then the
+// path-specific checks (giro and signup fields; renewal auth runs in the handler).
+// ---------------------------------------------------------------------------
+
+function decideCheckout(body = {}, env = process.env) {
+  if (body.paymentMethod === "spei") {
+    throw new ApiError(400, "El pago por SPEI no está disponible por el momento. Usa tarjeta de crédito o débito.");
+  }
+  if (body.planName === "Carrito" || body.posType === "cart" || body.isCartCheckout === true) {
+    throw new ApiError(400, "Los paquetes de hardware no están disponibles por el momento.");
+  }
+
+  const plan = resolveCheckoutPlan(body.planName, body.planType, env);
+  const businessId = parseInt(body.businessId, 10) || null;
+
+  // Renewal of an existing business (businessId without password): auth is checked by the caller.
+  if (businessId && !body.password) {
+    return { kind: "renewal", plan, businessId };
+  }
+
+  // Same classification provisioning uses: a giro it cannot resolve would fail after the charge.
+  const classification = body.posType ? resolveBusinessClassification({ pos_type: body.posType }) : null;
+  if (!classification?.business_type || !classification?.pos_type) {
+    throw new ApiError(400, "Selecciona el giro de tu negocio");
+  }
+  if (!body.password || !body.businessName || !body.ownerName) {
+    throw new ApiError(400, "Faltan datos para crear tu cuenta: nombre del negocio, tu nombre y contraseña.");
+  }
+  return { kind: "signup", plan, businessId: null };
+}
+
+// requireAuth (the same token verification as every authenticated route) run inline,
+// because /openpay/checkout is a public route.
+function authenticateInline(req, res) {
+  return new Promise((resolve, reject) => {
+    requireAuth(req, res, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Checkout session: customer → plan → subscription
 // Called by an authenticated admin user to initiate a recurring subscription.
 // ---------------------------------------------------------------------------
@@ -688,42 +825,31 @@ const createCheckoutSession = asyncHandler(async (req, res) => {
     planName
   } = req.body;
 
-  const businessId = parseInt(req.body.businessId) || null;
-  const amount = 10; // TEMP TEST — regresar a amount original después de prueba: parseFloat(req.body.amount) || 0
+  // SPEI (no account is provisioned from it yet) and hardware (paused) are rejected here,
+  // and plan/giro are validated, before any DB row, Openpay customer or charge exists.
+  const decision = decideCheckout(req.body);
+  const { plan } = decision;
+  const normalized = planType;
+  const amount = plan.amount;
+  const isNewSignup = decision.kind === "signup";
 
-  // ---------------------------------------------------------------------------
-  // SPEI path — generate a bank_account charge and return the CLABE
-  // ---------------------------------------------------------------------------
-  if (paymentMethod === "spei") {
-    const charge = await openPayService.createSpeiCharge({ amount, email, name, planName });
-    const clabe = charge.payment_method?.clabe || null;
-    const bank_name = charge.payment_method?.bank_name || null;
-    const due_date = charge.due_date || null;
-
-    // Fire-and-forget — never blocks the response
-    sendSpeiInstructionsEmail(email, {
-      name: name || email,
-      amount,
-      currency: 'MXN',
-      clabe,
-      bank_name,
-      due_date,
-      plan_name: planName || 'Ankode POS',
-    }).catch((err) => console.error('[SPEI-EMAIL] Failed to send instructions email:', err));
-
-    return res.status(201).json({
-      success: true,
-      paymentMethod: "spei",
-      clabe,
-      bank_name,
-      due_date,
-      orderId: charge.id
-    });
+  // The client amount is accepted for compatibility but never charged or stored.
+  const clientAmount = Number(req.body.amount);
+  if (!Number.isFinite(clientAmount) || Math.abs(clientAmount - amount) >= 0.005) {
+    console.warn(`[CHECKOUT] Client amount ${req.body.amount} differs from catalog amount ${amount} (plan=${plan.key}, cycle=${planType})`);
   }
 
-  const normalized = String(planType).toLowerCase();
-  const isCartCheckout = planName === 'Carrito' || posType === 'cart';
-  const isNewSignup = Boolean(password && businessName && ownerName && posType);
+  let businessId = null;
+  if (decision.kind === "renewal") {
+    await authenticateInline(req, res);
+    if (Number(req.user.business_id) !== decision.businessId) {
+      throw new ApiError(403, "No puedes modificar la suscripción de otro negocio");
+    }
+    if (!["admin", "superusuario"].includes(normalizeRole(req.user.role))) {
+      throw new ApiError(403, "Solo el administrador del negocio puede contratar el plan");
+    }
+    businessId = Number(req.user.business_id);
+  }
 
   console.log("[CHECKOUT] Request received:", {
     paymentMethod,
@@ -735,36 +861,6 @@ const createCheckoutSession = asyncHandler(async (req, res) => {
     ownerName,
     posType
   });
-
-  // ---------------------------------------------------------------------------
-  // Path C — Cargo único (accesorios/hardware sin suscripción)
-  // ---------------------------------------------------------------------------
-  if (isCartCheckout) {
-    try {
-      const customerId = await openPayService.createGuestCustomer(name || email, email);
-
-      const charge = await openPayService.createCharge({
-        customerId,
-        amount,
-        cardToken,
-        deviceSessionId,
-        description: `Compra Ankode - ${planName || 'Accesorios'}`,
-        email,
-      });
-
-      return res.json({
-        success: true,
-        orderId: charge.id,
-        message: 'Pago procesado correctamente',
-      });
-    } catch (err) {
-      console.error('[CHECKOUT PATH C ERROR]', err?.message || err);
-      return res.status(500).json({
-        message: err?.message || 'Error al procesar el pago',
-        details: err?.details || null,
-      });
-    }
-  }
 
   // ---------------------------------------------------------------------------
   // Path A — New business signup (no existing businessId)
@@ -810,18 +906,20 @@ const createCheckoutSession = asyncHandler(async (req, res) => {
         password,
         pos_type: posType,
         plan_type: normalized,
-        plan_name: planName || normalized,
+        plan_name: plan.plan_name,
         amount: Number(amount),
+        openpay_plan_id: plan.openpayPlanId,
         raw_checkout_payload: {
           planType: normalized,
           amount: Number(amount),
           posType,
-          planName: planName || normalized
+          planName: plan.plan_name,
+          planKey: plan.key
         }
       });
     } catch (onboardingError) {
-      console.error("[CHECKOUT] createPendingOnboarding failed:", onboardingError);
-      throw new ApiError(400, "Could not create onboarding record");
+      console.error("[CHECKOUT] createPendingOnboarding failed:", onboardingError.message);
+      throw new ApiError(400, "No se pudo registrar tu solicitud. Intenta de nuevo.");
     }
 
     // 2. Create OpenPay customer (no existing businessId — pass null)
@@ -836,8 +934,8 @@ const createCheckoutSession = asyncHandler(async (req, res) => {
       [customerId, orderId]
     );
 
-    // 4. Use production plan (no existing business_subscriptions to check)
-    const planId = process.env.OPENPAY_PLAN_ID || "p1avqjjaindjotrlfmg8"; // PROD PLAN ID — Basico $10 prueba
+    // 4. Openpay plan of the chosen plan and cycle, from the server catalog
+    const planId = plan.openpayPlanId;
 
     // 5. Create OpenPay subscription — card token linked to the recurring plan
     const subscriptionId = await openPayService.createSubscription(customerId, planId, cardToken);
@@ -862,24 +960,17 @@ const createCheckoutSession = asyncHandler(async (req, res) => {
   }
 
   // ---------------------------------------------------------------------------
-  // Path B — Existing business renewal (businessId present, no password)
-  // Preserved exactly from the original implementation.
+  // Path B — Existing business renewal (businessId present, no password).
+  // Authenticated above; businessId is the user's own business. Plan and amount
+  // come from the catalog (the stored openpay_plan_id is never reused).
   // ---------------------------------------------------------------------------
   console.log("[CHECKOUT] Taking Path B — existing business renewal");
 
   // 1. Ensure OpenPay customer exists for this business (idempotent)
   const customerId = await openPayService.createCustomer(businessId, name, email);
 
-  // 2. Ensure OpenPay plan exists — check DB first, create only if missing
-  const { rows: subRows } = await pool.query(
-    `SELECT openpay_plan_id
-     FROM business_subscriptions
-     WHERE business_id = $1
-     LIMIT 1`,
-    [Number(businessId)]
-  );
-
-  let planId = subRows[0]?.openpay_plan_id || process.env.OPENPAY_PLAN_ID || "p1avqjjaindjotrlfmg8"; // PROD PLAN ID — Basico $10 prueba
+  // 2. Openpay plan of the chosen plan and cycle, from the server catalog
+  const planId = plan.openpayPlanId;
 
   // 3. Create OpenPay subscription — links the card token to the recurring plan
   const subscriptionId = await openPayService.createSubscription(customerId, planId, cardToken);
@@ -897,7 +988,7 @@ const createCheckoutSession = asyncHandler(async (req, res) => {
          plan_name               = COALESCE($6, plan_name),
          updated_at              = NOW()
      WHERE business_id = $7`,
-    [customerId, planId, subscriptionId, Number(amount), normalized, planName || null, Number(businessId)]
+    [customerId, planId, subscriptionId, Number(amount), normalized, plan.plan_name, Number(businessId)]
   );
 
   await saveAuditLog({
@@ -970,5 +1061,6 @@ module.exports = {
   handleWebhook,
   verifyWebhook,
   createCheckoutSession,
-  antifraudCheck
+  antifraudCheck,
+  decideCheckout
 };

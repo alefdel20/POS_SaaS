@@ -368,9 +368,12 @@ async function syncBusinessPaymentReminder(businessId, client = pool) {
   return rows[0];
 }
 
-async function initializeBusinessSubscriptionForNewBusiness(business, actorId, isTrial = false, client = pool) {
+// options.planType: billing cycle of a paid (non-trial) signup, "monthly" (default) or
+// "yearly". Trial signups are always monthly, as before.
+async function initializeBusinessSubscriptionForNewBusiness(business, actorId, isTrial = false, client = pool, options = {}) {
   const anchorDate = formatDateOnly(business.created_at);
-  const nextPaymentDate = calculateNextPaymentDate(anchorDate, "monthly", anchorDate);
+  const paidPlanType = !isTrial && options.planType === "yearly" ? "yearly" : "monthly";
+  const nextPaymentDate = calculateNextPaymentDate(anchorDate, paidPlanType, anchorDate);
   let rows;
 
   if (isTrial) {
@@ -443,7 +446,7 @@ async function initializeBusinessSubscriptionForNewBusiness(business, actorId, i
          report_whatsapp_enabled,
          report_email_enabled
        )
-       VALUES ($1, 'monthly', $2, $3, 0, TRUE, 'Alta inicial del negocio', NULL, NULL, $4, $4,
+       VALUES ($1, $5, $2, $3, 0, TRUE, 'Alta inicial del negocio', NULL, NULL, $4, $4,
                NULL, NULL, NULL, NULL, NULL, TRUE, FALSE)
        ON CONFLICT (business_id) DO UPDATE
          SET plan_type = EXCLUDED.plan_type,
@@ -456,7 +459,7 @@ async function initializeBusinessSubscriptionForNewBusiness(business, actorId, i
              updated_by = EXCLUDED.updated_by,
              updated_at = NOW()
        RETURNING *`,
-      [business.id, anchorDate, nextPaymentDate, actorId || null]
+      [business.id, anchorDate, nextPaymentDate, actorId || null, paidPlanType]
     ));
   }
 
@@ -724,11 +727,43 @@ async function assertBusinessAccessAllowed(user, client = pool) {
   return { blocked: false, subscription };
 }
 
+// Prices in MXN, IVA included. Yearly = monthly x 10. openpay_plan_env names the env
+// var holding the Openpay plan id per cycle (same vars as OPENPAY_PLAN_IDS below).
 const PLAN_CATALOG = {
-  basico:     { plan_name: 'Básico',     subscription_amount: 349.00, max_branches: 1 },
-  premium:    { plan_name: 'Premium',    subscription_amount: 699.00, max_branches: 3 },
-  enterprise: { plan_name: 'Enterprise', subscription_amount: 999.00, max_branches: 5 },
+  basico:     { plan_name: 'Básico',     subscription_amount: 349.00, yearly_amount: 3490.00, max_branches: 1,
+                openpay_plan_env: { monthly: 'OPENPAY_PLAN_ID_BASICO',     yearly: 'OPENPAY_PLAN_ID_BASICO_ANUAL' } },
+  premium:    { plan_name: 'Premium',    subscription_amount: 699.00, yearly_amount: 6990.00, max_branches: 3,
+                openpay_plan_env: { monthly: 'OPENPAY_PLAN_ID_PREMIUM',    yearly: 'OPENPAY_PLAN_ID_PREMIUM_ANUAL' } },
+  enterprise: { plan_name: 'Enterprise', subscription_amount: 999.00, yearly_amount: 9990.00, max_branches: 5,
+                openpay_plan_env: { monthly: 'OPENPAY_PLAN_ID_ENTERPRISE', yearly: 'OPENPAY_PLAN_ID_ENTERPRISE_ANUAL' } },
 };
+
+const CHECKOUT_PLAN_TYPES = new Set(['monthly', 'yearly']);
+
+// Server-side plan for a checkout: amount and Openpay plan id always come from the
+// catalog. Only basico/premium/enterprise (keys or visible names, case and accent
+// insensitive) are sellable; anything else (All-Inclusive, Starter, Dúo, Pro-Caja,
+// Carrito, hardware, empty) is a 400. Never uses the TEST plan.
+function resolveCheckoutPlan(planName, planType, env = process.env) {
+  const key = String(planName || '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .trim()
+    .toLowerCase();
+  const plan = Object.prototype.hasOwnProperty.call(PLAN_CATALOG, key) ? PLAN_CATALOG[key] : null;
+  if (!plan) throw new ApiError(400, 'Plan no disponible. Planes disponibles: Básico, Premium, Enterprise');
+  if (!CHECKOUT_PLAN_TYPES.has(planType)) throw new ApiError(400, 'planType debe ser monthly o yearly');
+
+  const openpayPlanId = String(env?.[plan.openpay_plan_env[planType]] || '').trim();
+  if (!openpayPlanId) throw new ApiError(503, `Plan de OpenPay no configurado para ${key} (${planType})`);
+
+  return {
+    key,
+    plan_name: plan.plan_name,
+    amount: planType === 'yearly' ? plan.yearly_amount : plan.subscription_amount,
+    openpayPlanId
+  };
+}
 
 const OPENPAY_PLAN_IDS = {
   basico:           process.env.OPENPAY_PLAN_ID_BASICO,
@@ -897,6 +932,7 @@ module.exports = {
   syncBusinessPaymentReminder,
   assertBusinessAccessAllowed,
   PLAN_CATALOG,
+  resolveCheckoutPlan,
   OPENPAY_PLAN_IDS,
   changePlan,
   upgradePlan

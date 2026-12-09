@@ -20,6 +20,7 @@ const { resolveBusinessClassification } = require("../utils/business");
 const { initializeBusinessSubscriptionForNewBusiness } = require("./businessSubscriptionService");
 const { saveAuditLog } = require("./auditLogService");
 const { sendPaymentFailedEmail, sendReactivationEmail } = require("./emailService");
+const { seedInitialCatalogInSavepoint } = require("./initialCatalogSeedService");
 
 // ---------------------------------------------------------------------------
 // Internal helpers (same logic as authService / businessService)
@@ -40,6 +41,48 @@ function slugify(value) {
 function usernameFromEmail(email) {
   const local = String(email || "").split("@")[0];
   return slugify(local) || "admin";
+}
+
+// Inside the provisioning transaction, so the business and the mark commit together.
+async function markProvisioned(client, orderId, businessId, userId) {
+  await client.query(
+    `UPDATE pending_onboardings
+     SET status = 'provisioned',
+         provisioned_business_id = $1,
+         provisioned_user_id = $2,
+         updated_at = NOW()
+     WHERE order_id = $3`,
+    [businessId, userId, String(orderId)]
+  );
+}
+
+function onboardingPlanType(row) {
+  return row?.plan_type === "yearly" ? "yearly" : "monthly";
+}
+
+// Links the business subscription to the Openpay customer/subscription of the paid
+// signup, so later renewal webhooks resolve the business (resolveBusinessIdFromTransaction
+// matches business_subscriptions.openpay_customer_id). Plain SET: safe to repeat.
+async function copyOnboardingBillingToSubscription(client, businessId, row) {
+  await client.query(
+    `UPDATE business_subscriptions
+     SET openpay_customer_id = $1,
+         openpay_subscription_id = $2,
+         openpay_plan_id = $3,
+         plan_type = $4,
+         subscription_amount = $5,
+         payment_provider = 'openpay',
+         updated_at = NOW()
+     WHERE business_id = $6`,
+    [
+      row.openpay_customer_id || null,
+      row.openpay_subscription_id || null,
+      row.openpay_plan_id || null,
+      onboardingPlanType(row),
+      row.amount === null || row.amount === undefined ? null : Number(row.amount),
+      businessId
+    ]
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -143,13 +186,15 @@ async function createPendingOnboarding(payload) {
 // Called by handleWebhook after charge.succeeded.
 // Idempotent: safe to call multiple times for the same order_id.
 //
-// Provisions in a single transaction:
+// Provisions in a single transaction (pending row locked FOR UPDATE first):
 //   1. businesses row
 //   2. users row (role=admin, pre-stored password_hash inserted directly)
 //   3. company_profiles row
-//   4. business_subscriptions row (via initializeBusinessSubscriptionForNewBusiness)
-//   5. audit log entry
-// Then marks pending_onboarding as 'provisioned' and sends welcome email.
+//   4. default branch + initial catalog seed (seed in a savepoint)
+//   5. business_subscriptions row (via initializeBusinessSubscriptionForNewBusiness)
+//   6. audit log entry
+//   7. pending_onboarding marked 'provisioned'
+// The welcome email is sent by the caller (webhook).
 // ---------------------------------------------------------------------------
 
 async function provisionBusinessFromOnboarding(orderId) {
@@ -199,6 +244,32 @@ async function provisionBusinessFromOnboarding(orderId) {
   try {
     await client.query("BEGIN");
 
+    // Serialize duplicate webhooks for the same order: the second one waits here and
+    // re-reads the status once the first one has committed (or rolled back).
+    const { rows: lockedRows } = await client.query(
+      `SELECT status, provisioned_business_id, provisioned_user_id
+       FROM pending_onboardings
+       WHERE order_id = $1
+       FOR UPDATE`,
+      [String(orderId)]
+    );
+    const locked = lockedRows[0];
+    if (locked?.status === "provisioned") {
+      await client.query("ROLLBACK");
+      console.info(`[PROVISIONING] order_id=${orderId} already provisioned (after lock), skipping`);
+      return {
+        alreadyProvisioned: true,
+        provisioned_business_id: locked.provisioned_business_id,
+        provisioned_user_id: locked.provisioned_user_id
+      };
+    }
+    if (!locked || locked.status !== "pending") {
+      throw new ApiError(
+        409,
+        `Onboarding for order_id=${orderId} is in ${locked?.status || "missing"} state and cannot be re-provisioned automatically`
+      );
+    }
+
     // If the email already exists in a cancelled or trial-expired business, reactivate it instead of creating a new one
     const { rows: cancelledEmailRows } = await client.query(
       `SELECT u.id AS user_id, u.business_id, u.full_name
@@ -215,7 +286,7 @@ async function provisionBusinessFromOnboarding(orderId) {
     const cancelledUser = cancelledEmailRows[0];
     if (cancelledUser) {
       const nextPaymentDate = new Date();
-      nextPaymentDate.setMonth(nextPaymentDate.getMonth() + 1);
+      nextPaymentDate.setMonth(nextPaymentDate.getMonth() + (onboardingPlanType(row) === "yearly" ? 12 : 1));
       const nextPaymentDateStr = nextPaymentDate.toISOString().slice(0, 10);
 
       await client.query(
@@ -236,17 +307,9 @@ async function provisionBusinessFromOnboarding(orderId) {
         `UPDATE users SET is_active = TRUE, updated_at = NOW() WHERE business_id = $1`,
         [cancelledUser.business_id]
       );
+      await copyOnboardingBillingToSubscription(client, cancelledUser.business_id, row);
+      await markProvisioned(client, orderId, cancelledUser.business_id, cancelledUser.user_id);
       await client.query("COMMIT");
-
-      await pool.query(
-        `UPDATE pending_onboardings
-         SET status = 'provisioned',
-             provisioned_business_id = $1,
-             provisioned_user_id = $2,
-             updated_at = NOW()
-         WHERE order_id = $3`,
-        [cancelledUser.business_id, cancelledUser.user_id, orderId]
-      );
 
       console.info(
         `[PROVISIONING] Reactivated cancelled business_id=${cancelledUser.business_id} for email=${email}, order_id=${orderId}`
@@ -272,9 +335,9 @@ async function provisionBusinessFromOnboarding(orderId) {
       [business_name]
     );
     if (existingBusiness[0]) {
-      const reason = `Business "${business_name}" already exists`;
-      await _markFailed(orderId, reason);
-      throw new ApiError(409, reason);
+      // Marked failed (with this reason) by the catch below, after ROLLBACK releases the row
+      // lock: writing it here through another pool connection would wait on our own lock.
+      throw new ApiError(409, `Business "${business_name}" already exists`);
     }
 
     // Slug uniqueness loop — same algorithm as registerBusiness and createBusiness
@@ -343,8 +406,20 @@ async function provisionBusinessFromOnboarding(orderId) {
       [business.id, user.id]
     );
 
+    // 4a. Default branch (same shape as the init.js backfill), only if none exists
+    await client.query(
+      `INSERT INTO branches (business_id, name, pos_type, is_default, is_active, created_at, updated_at)
+       SELECT $1, $2, $3, TRUE, TRUE, NOW(), NOW()
+       WHERE NOT EXISTS (SELECT 1 FROM branches WHERE business_id = $1 AND is_default = TRUE)`,
+      [business.id, business.name, resolvedPosType]
+    );
+
+    // 4b. Initial catalog for the giro (guided giros only get their seed-run mark), in a
+    // savepoint: a seed failure is logged and the business is still created.
+    await seedInitialCatalogInSavepoint(client, business, "[PROVISIONING]");
+
     // 5. Initialize subscription (enforcement=true, monthly, anchor=today)
-    await initializeBusinessSubscriptionForNewBusiness(business, user.id, false, client);
+    await initializeBusinessSubscriptionForNewBusiness(business, user.id, false, client, { planType: onboardingPlanType(row) });
 
     // 5a. Persist plan_name from the onboarding record into business_subscriptions
     if (plan_name) {
@@ -353,6 +428,9 @@ async function provisionBusinessFromOnboarding(orderId) {
         [String(plan_name), business.id]
       );
     }
+
+    // 5b. Openpay ids, cycle and amount of the paid signup (renewals match on these)
+    await copyOnboardingBillingToSubscription(client, business.id, row);
 
     // 6. Audit log entry consistent with registerBusiness
     await saveAuditLog({
@@ -374,19 +452,9 @@ async function provisionBusinessFromOnboarding(orderId) {
       metadata: { onboarding: true, role: "admin", order_id: orderId }
     }, { client });
 
+    // 7. Same transaction: the business and its 'provisioned' mark commit together
+    await markProvisioned(client, orderId, business.id, user.id);
     await client.query("COMMIT");
-
-    // Mark onboarding as provisioned — separate from the business transaction so a
-    // failure here does not roll back the already-created business
-    await pool.query(
-      `UPDATE pending_onboardings
-       SET status = 'provisioned',
-           provisioned_business_id = $1,
-           provisioned_user_id = $2,
-           updated_at = NOW()
-       WHERE order_id = $3`,
-      [business.id, user.id, orderId]
-    );
 
     console.info(
       `[PROVISIONING] Business provisioned: order_id=${orderId}, ` +
@@ -397,13 +465,13 @@ async function provisionBusinessFromOnboarding(orderId) {
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});
     console.error(`[PROVISIONING] Error provisioning order_id=${orderId}:`, error.message);
-    // Marcar onboarding como failed para que el polling lo detecte
+    // Marcar onboarding como failed para que el polling lo detecte (nunca pisa 'provisioned')
     try {
       await pool.query(
         `UPDATE pending_onboardings
-         SET status = 'failed', updated_at = NOW()
+         SET status = 'failed', failure_reason = $2, updated_at = NOW()
          WHERE order_id = $1 AND status = 'pending'`,
-        [orderId]
+        [orderId, String(error?.message || "Unknown error").slice(0, 500)]
       );
     } catch (updateErr) {
       console.error('[PROVISIONING] Could not mark onboarding as failed:', updateErr.message);
@@ -470,7 +538,7 @@ async function _markFailed(orderId, reason) {
   await pool.query(
     `UPDATE pending_onboardings
      SET status = 'failed', failure_reason = $1, updated_at = NOW()
-     WHERE order_id = $2`,
+     WHERE order_id = $2 AND status = 'pending'`,
     [String(reason || "Unknown error").slice(0, 500), String(orderId)]
   ).catch((dbError) => {
     console.error(`[PROVISIONING] Failed to write failure status for order_id=${orderId}:`, dbError.message);
