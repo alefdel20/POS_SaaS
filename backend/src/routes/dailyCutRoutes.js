@@ -13,6 +13,7 @@ router.get("/manual", requireRole(["superadmin", "superusuario", "admin", "geren
 router.post("/manual", requireRole(["superadmin", "superusuario", "admin", "gerente", "cajero", "cashier"]), controller.manualCutValidation, controller.createManualCut);
 
 router.post("/cash-register/open", requireRole(["superadmin", "superusuario", "admin", "gerente", "cajero", "cashier"]), controller.openCashRegisterValidation, controller.openCashRegister);
+router.post("/cash-register/close", requireRole(["superadmin", "superusuario", "admin", "gerente", "cajero", "cashier"]), controller.closeCashRegister);
 router.get("/cash-register/current", requireRole(["superadmin", "superusuario", "admin", "gerente", "cajero", "cashier"]), controller.getCurrentSession);
 
 module.exports = router;

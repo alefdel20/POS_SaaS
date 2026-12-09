@@ -51,7 +51,8 @@ const TICKET_SYSTEM_PROMPT = [
   "- date: fecha de emisión en formato AAAA-MM-DD.",
   "- total: importe total pagado, como número sin símbolo de moneda.",
   "- folio: número de ticket, folio o nota.",
-  "- lines: un elemento por producto comprado. name es la descripción tal como aparece; qty es la cantidad; unit_cost es el precio unitario (si solo aparece el importe de la línea, divídelo entre la cantidad); sku y barcode solo si aparecen impresos.",
+  "- lines: un elemento por producto comprado. name es la descripción tal como aparece; qty es la cantidad; unit_cost es el precio unitario final pagado, con IVA incluido, tal como aparece impreso en la línea (si solo aparece el importe de la línea, divídelo entre la cantidad); sku y barcode solo si aparecen impresos.",
+  "- Si el ticket desglosa el IVA al final (subtotal + IVA), usa el precio impreso en cada línea tal cual: no calcules, sumes ni quites impuestos por tu cuenta.",
   "- Si un dato no se ve o no es legible, usa null. No inventes ni completes datos.",
   "- Si la imagen no es un ticket de compra, devuelve lines vacío y los demás campos en null."
 ].join("\n");

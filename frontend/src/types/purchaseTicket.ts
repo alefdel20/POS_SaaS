@@ -56,6 +56,9 @@ export interface TicketConfirmLine {
   unit_cost: number;
 }
 
+// Credito no: el backend responde 400 hasta que existan cuentas por pagar.
+export type TicketPaymentMethod = "cash" | "card" | "transfer";
+
 export interface TicketConfirmRequest {
   image_sha256: string;
   supplier_id: number | null;
@@ -63,6 +66,8 @@ export interface TicketConfirmRequest {
   total: number;
   folio: string | null;
   acknowledge_possible_duplicate?: boolean;
+  // Sin el campo el backend usa "cash".
+  payment_method?: TicketPaymentMethod;
   lines: TicketConfirmLine[];
 }
 

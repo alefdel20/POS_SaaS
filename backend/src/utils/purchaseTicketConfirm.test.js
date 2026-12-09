@@ -330,9 +330,46 @@ test("egreso: uno solo por ticket, en efectivo, por el total confirmado", async 
   assert.deepEqual(expense.metadata, {
     source_module: "purchase_tickets", purchase_ticket_id: json.ticket_id, ticket_date: "2026-10-10", folio: "A-1029",
     total: 500, lines_total: 604, line_count: 3, supplier_id: 10, supplier_name: "Abarrotes El Sol",
+    payment_method: "cash",
     restock_history_ids: db.state.purchase_ticket_lines.map((line) => line.restock_history_id)
   });
   assert.equal(expense.metadata.restock_history_ids.length, 3);
+});
+
+test("metodo de pago: sin campo es cash; card y transfer se guardan en el egreso y su metadata", async () => {
+  for (const [paymentMethod, expected] of [[undefined, "cash"], [null, "cash"], ["cash", "cash"], ["card", "card"], ["transfer", "transfer"]]) {
+    startCase();
+    const body = paymentMethod === undefined ? ticketBody() : ticketBody({ payment_method: paymentMethod });
+    const { status, json } = await confirm(ADMIN, body);
+    assert.equal(status, 201, String(paymentMethod));
+    const [expense] = db.state.expenses;
+    assert.equal(expense.payment_method, expected);
+    assert.equal(expense.metadata.payment_method, expected);
+    assert.equal(json.summary.expense.payment_method, expected);
+  }
+});
+
+test("metodo de pago: credit y valores invalidos dan 400 sin abrir transaccion", async () => {
+  startCase();
+  const credit = await confirm(ADMIN, ticketBody({ payment_method: "credit" }));
+  assert.equal(credit.status, 400);
+  assert.equal(credit.json.message, "Las compras a crédito aún no están disponibles");
+  for (const paymentMethod of ["efectivo", "CASH", "", 1, true, {}]) {
+    const { status } = await confirm(ADMIN, ticketBody({ payment_method: paymentMethod }));
+    assert.equal(status, 400, JSON.stringify(paymentMethod));
+  }
+  assert.equal(db.transactions.begin, 0);
+  assert.equal(db.state.expenses.length, 0);
+});
+
+test("metodo de pago: anular un ticket con transferencia anula su egreso igual que en efectivo", async () => {
+  startCase();
+  const { json } = await confirm(ADMIN, ticketBody({ payment_method: "transfer" }));
+  const voided = await voidTicket(ADMIN, json.ticket_id, { reason: "Ticket capturado por error" });
+  assert.equal(voided.status, 200);
+  const [expense] = db.state.expenses;
+  assert.equal(expense.payment_method, "transfer");
+  assert.equal(expense.is_voided, true);
 });
 
 test("roles: superusuario (alias superadmin), admin y gerente confirman", async () => {

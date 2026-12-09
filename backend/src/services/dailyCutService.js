@@ -75,6 +75,8 @@ const CUT_METRICS_CTE_SQL = `
     FROM expenses
     WHERE expenses.business_id = $1
       AND expenses.is_voided = FALSE
+      -- A purchase paid by card/transfer never left the drawer.
+      AND NOT (COALESCE(expenses.movement_type, 'general_expense') = 'inventory_restock' AND COALESCE(expenses.payment_method, 'cash') <> 'cash')
   ),
   cashflow AS (
     SELECT
@@ -538,9 +540,16 @@ async function listManualCuts(filters = {}, actor) {
   }));
 }
 
+// Same roles as POST /daily-cuts/manual (superadmin/cashier normalize to these).
+const MANUAL_CUT_ROLES = ["superusuario", "admin", "gerente", "cajero"];
+
+function canCreateManualCut(role) {
+  return MANUAL_CUT_ROLES.includes(normalizeRole(role) || "");
+}
+
 async function createManualCut(payload = {}, actor) {
   const actorRole = normalizeRole(actor?.role);
-  if (!["superusuario", "admin", "cajero"].includes(actorRole || "")) {
+  if (!canCreateManualCut(actorRole)) {
     throw new ApiError(403, "Forbidden");
   }
   const businessId = requireActorBusinessId(actor);
@@ -613,61 +622,48 @@ async function createManualCut(payload = {}, actor) {
   }
 }
 
-async function openCashRegister(payload = {}, actor) {
-  const businessId = requireActorBusinessId(actor);
-  const openingAmount = Number(payload.opening_amount ?? 0);
-  const branchId = payload.branch_id ? Number(payload.branch_id) : null;
-  const notes = String(payload.notes || "").trim() || null;
+const SESSION_OPEN_MESSAGE = "Ya existe una sesión de caja abierta para este negocio";
+const SESSION_NOTES_MAX_LENGTH = 500;
+const AUTO_CLOSE_NOTE = "Cerrada automáticamente al abrir una nueva caja";
 
-  const { rows: existing } = branchId
-    ? await pool.query(
-        `SELECT id FROM cash_register_sessions
-         WHERE business_id = $1 AND branch_id = $2 AND status = 'open'
-         LIMIT 1`,
-        [businessId, branchId]
-      )
-    : await pool.query(
-        `SELECT id FROM cash_register_sessions
-         WHERE business_id = $1 AND branch_id IS NULL AND status = 'open'
-         LIMIT 1`,
-        [businessId]
-      );
-
-  if (existing.length > 0) {
-    throw new ApiError(409, "Ya existe una sesión de caja abierta para este negocio");
-  }
-
-  const { rows } = await pool.query(
-    `INSERT INTO cash_register_sessions
-       (business_id, branch_id, opened_by, opening_amount, notes, status)
-     VALUES ($1, $2, $3, $4, $5, 'open')
-     RETURNING id, opening_amount, opened_at`,
-    [businessId, branchId, actor.id, openingAmount, notes]
-  );
-
-  return {
-    session_id: Number(rows[0].id),
-    opening_amount: Number(rows[0].opening_amount),
-    opened_at: rows[0].opened_at
-  };
+function toBranchId(value) {
+  return value ? Number(value) : null;
 }
 
-async function getCurrentSession(actor) {
-  const businessId = requireActorBusinessId(actor);
-  const branchId = actor.branch_id ? Number(actor.branch_id) : null;
+// Body of POST /daily-cuts/cash-register/close. Throws 400.
+function parseCloseCashRegisterPayload(payload = {}) {
+  const rawAmount = payload?.closing_amount;
+  let closingAmount = null;
+  if (rawAmount !== undefined && rawAmount !== null && rawAmount !== "") {
+    closingAmount = typeof rawAmount === "number" || typeof rawAmount === "string" ? Number(rawAmount) : NaN;
+    if (!Number.isFinite(closingAmount) || closingAmount < 0) {
+      throw new ApiError(400, "closing_amount debe ser un número mayor o igual a 0");
+    }
+  }
+  const rawNotes = payload?.notes;
+  if (rawNotes !== undefined && rawNotes !== null && typeof rawNotes !== "string") {
+    throw new ApiError(400, "notes debe ser texto");
+  }
+  const notes = String(rawNotes || "").trim().slice(0, SESSION_NOTES_MAX_LENGTH) || null;
+  return { closingAmount, notes };
+}
 
+// The actor's visible open session. With a branch: that branch's session or
+// a branchless one (sessions opened before the branch fix were saved with
+// NULL). Without a branch: branchless only, as before.
+async function findVisibleOpenSession(db, businessId, branchId) {
   const { rows } = branchId
-    ? await pool.query(
-        `SELECT crs.id, crs.opening_amount, crs.opened_at, u.full_name AS opened_by_name
+    ? await db.query(
+        `SELECT crs.id, crs.branch_id, crs.opening_amount, crs.opened_at, u.full_name AS opened_by_name
          FROM cash_register_sessions crs
          INNER JOIN users u ON u.id = crs.opened_by
-         WHERE crs.business_id = $1 AND crs.branch_id = $2 AND crs.status = 'open'
+         WHERE crs.business_id = $1 AND (crs.branch_id = $2 OR crs.branch_id IS NULL) AND crs.status = 'open'
          ORDER BY crs.opened_at DESC
          LIMIT 1`,
         [businessId, branchId]
       )
-    : await pool.query(
-        `SELECT crs.id, crs.opening_amount, crs.opened_at, u.full_name AS opened_by_name
+    : await db.query(
+        `SELECT crs.id, crs.branch_id, crs.opening_amount, crs.opened_at, u.full_name AS opened_by_name
          FROM cash_register_sessions crs
          INNER JOIN users u ON u.id = crs.opened_by
          WHERE crs.business_id = $1 AND crs.branch_id IS NULL AND crs.status = 'open'
@@ -675,15 +671,158 @@ async function getCurrentSession(actor) {
          LIMIT 1`,
         [businessId]
       );
+  return rows[0] || null;
+}
 
-  if (!rows[0]) return null;
-
+function sessionSummary(row) {
   return {
-    session_id: Number(rows[0].id),
-    opening_amount: Number(rows[0].opening_amount),
-    opened_at: rows[0].opened_at,
-    opened_by_name: rows[0].opened_by_name || ""
+    session_id: Number(row.id),
+    opening_amount: Number(row.opening_amount),
+    opened_at: row.opened_at,
+    opened_by_name: row.opened_by_name || ""
   };
 }
 
-module.exports = { recomputeDailyCut, listDailyCuts, getTodayDailyCut, getHourlySales, exportDailyCutsExcel, listManualCuts, createManualCut, openCashRegister, getCurrentSession };
+function sessionOpenError(row) {
+  return new ApiError(409, SESSION_OPEN_MESSAGE, row
+    ? { reason: "session_open", session: { session_id: Number(row.id), opened_at: row.opened_at, opened_by_name: row.opened_by_name || "" } }
+    : { reason: "session_open" });
+}
+
+// UPDATE ... WHERE status = 'open' locks the row and re-checks the status, so
+// of two concurrent closes only one gets a row back (the other gets null).
+async function closeSessionRow(client, session, businessId, actor, { closingAmount = null, note = null, autoClosed = false } = {}) {
+  const { rows } = await client.query(
+    `UPDATE cash_register_sessions
+     SET status = 'closed',
+         closed_at = NOW(),
+         closed_by = $3,
+         closing_amount = $4,
+         notes = CASE
+           WHEN $5::text IS NULL THEN notes
+           WHEN COALESCE(notes, '') = '' THEN $5::text
+           ELSE notes || E'\\n' || $5::text
+         END
+     WHERE id = $1 AND business_id = $2 AND status = 'open'
+     RETURNING id, branch_id, opening_amount, closing_amount, opened_at, closed_at, notes`,
+    [session.id, businessId, actor.id, closingAmount, note]
+  );
+  const closed = rows[0];
+  if (!closed) return null;
+
+  await saveAuditLog({
+    business_id: businessId,
+    usuario_id: actor.id,
+    modulo: "daily_cuts",
+    accion: "close_cash_register",
+    entidad_tipo: "cash_register_session",
+    entidad_id: closed.id,
+    detalle_anterior: { status: "open", opened_at: session.opened_at, opening_amount: Number(session.opening_amount) },
+    detalle_nuevo: {
+      status: "closed",
+      closed_at: closed.closed_at,
+      closing_amount: closed.closing_amount === null ? null : Number(closed.closing_amount),
+      notes: closed.notes
+    },
+    motivo: note || "",
+    metadata: { actor_role: normalizeRole(actor?.role), auto_closed: autoClosed }
+  }, { client });
+
+  return closed;
+}
+
+async function openCashRegister(payload = {}, actor) {
+  const businessId = requireActorBusinessId(actor);
+  const openingAmount = Number(payload.opening_amount ?? 0);
+  const branchId = toBranchId(payload.branch_id) ?? toBranchId(actor.branch_id);
+  const notes = String(payload.notes || "").trim() || null;
+  const closePrevious = payload.close_previous === true;
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const existing = await findVisibleOpenSession(client, businessId, branchId);
+    if (existing) {
+      if (!closePrevious) throw sessionOpenError(existing);
+      // Closed concurrently (null): fine, the INSERT below decides.
+      await closeSessionRow(client, existing, businessId, actor, { note: AUTO_CLOSE_NOTE, autoClosed: true });
+    }
+
+    const { rows } = await client.query(
+      `INSERT INTO cash_register_sessions
+         (business_id, branch_id, opened_by, opening_amount, notes, status)
+       VALUES ($1, $2, $3, $4, $5, 'open')
+       RETURNING id, opening_amount, opened_at`,
+      [businessId, branchId, actor.id, openingAmount, notes]
+    );
+    await client.query("COMMIT");
+
+    return {
+      session_id: Number(rows[0].id),
+      opening_amount: Number(rows[0].opening_amount),
+      opened_at: rows[0].opened_at
+    };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    // Two opens racing: a partial unique index decides; same 409 as the check.
+    if (error?.code === "23505" && /cash_register/.test(String(error.constraint || error.message))) {
+      throw sessionOpenError(await findVisibleOpenSession(pool, businessId, branchId).catch(() => null));
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function closeCashRegister(payload = {}, actor) {
+  const { closingAmount, notes } = parseCloseCashRegisterPayload(payload);
+  const businessId = requireActorBusinessId(actor);
+  const branchId = toBranchId(actor.branch_id);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const session = await findVisibleOpenSession(client, businessId, branchId);
+    if (!session) throw new ApiError(404, "No hay una caja abierta para cerrar");
+
+    const closed = await closeSessionRow(client, session, businessId, actor, { closingAmount, note: notes });
+    if (!closed) throw new ApiError(409, "La caja ya fue cerrada por otra persona", { reason: "already_closed", session_id: Number(session.id) });
+
+    await client.query("COMMIT");
+    return {
+      session_id: Number(closed.id),
+      status: "closed",
+      opening_amount: Number(closed.opening_amount),
+      closing_amount: closed.closing_amount === null ? null : Number(closed.closing_amount),
+      opened_at: closed.opened_at,
+      closed_at: closed.closed_at,
+      notes: closed.notes || null
+    };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function getCurrentSession(actor) {
+  const businessId = requireActorBusinessId(actor);
+  const session = await findVisibleOpenSession(pool, businessId, toBranchId(actor.branch_id));
+  return session ? sessionSummary(session) : null;
+}
+
+module.exports = {
+  recomputeDailyCut,
+  listDailyCuts,
+  getTodayDailyCut,
+  getHourlySales,
+  exportDailyCutsExcel,
+  listManualCuts,
+  createManualCut,
+  openCashRegister,
+  closeCashRegister,
+  getCurrentSession,
+  canCreateManualCut,
+  parseCloseCashRegisterPayload
+};

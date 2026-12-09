@@ -4,7 +4,7 @@ import { useAuth } from "../context/AuthContext";
 import type { DailyCut, ManualCut, User } from "../types";
 import { currency, dateLabel, shortDate } from "../utils/format";
 import { isCashierRole, isManagementRole } from "../utils/roles";
-import { getMexicoCityDateInputValue } from "../utils/timezone";
+import { MEXICO_CITY_TIMEZONE, formatMexicoCityDate, getMexicoCityDateInputValue } from "../utils/timezone";
 import { resolveBusinessVertical } from "../utils/navigation";
 import { API_BASE_URL } from "../api/config";
 import { AreaChart, Area, BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
@@ -20,6 +20,30 @@ type FilterState = {
 type Denominations = Record<string, number>;
 type CashCutFilter = "all" | "cash" | "manual";
 type HourlySale = { hour: number; total: number };
+type CashSession = { session_id: number; opening_amount: number; opened_at: string; opened_by_name: string };
+
+// opened_at is a UTC ISO string; older responses may lack the "Z".
+function sessionDate(openedAt: string) {
+  return new Date(openedAt.endsWith("Z") ? openedAt : `${openedAt}Z`);
+}
+
+// Always CDMX, whatever timezone the device uses.
+function formatSessionTime(openedAt: string) {
+  return sessionDate(openedAt).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", timeZone: MEXICO_CITY_TIMEZONE });
+}
+
+// Opened on an earlier CDMX calendar day (YYYY-MM-DD strings compare in order).
+function isStaleSession(openedAt: string) {
+  return getMexicoCityDateInputValue(sessionDate(openedAt)) < getMexicoCityDateInputValue();
+}
+
+function cashRegisterErrorMessage(error: unknown, fallback: string) {
+  const status = (error as { status?: number })?.status;
+  if (status === 403) return "No tienes permiso para abrir o cerrar la caja.";
+  if (status === 404) return "No hay una caja abierta para cerrar.";
+  if (status === 409) return "La caja ya fue cerrada por otra persona.";
+  return error instanceof Error && error.message ? error.message : fallback;
+}
 
 const BILL_DENOMINATIONS: number[] = [1000, 500, 200, 100, 50, 20];
 const COIN_DENOMINATIONS: number[] = [10, 5, 2, 1, 0.5];
@@ -85,28 +109,24 @@ export function DailyCutPage() {
   const [cashCountSuccess, setCashCountSuccess] = useState("");
   const [showCashCount, setShowCashCount] = useState(false);
   const [cashCutFilter, setCashCutFilter] = useState<CashCutFilter>("all");
-  const [cashSession, setCashSession] = useState<{
-    session_id: number;
-    opening_amount: number;
-    opened_at: string;
-    opened_by_name: string;
-  } | null>(null);
+  const [cashSession, setCashSession] = useState<CashSession | null>(null);
   const [openingInput, setOpeningInput] = useState("");
   const [openingCash, setOpeningCash] = useState(false);
   const [sessionError, setSessionError] = useState("");
+  const [showCloseRegister, setShowCloseRegister] = useState(false);
+  const [closingAmountInput, setClosingAmountInput] = useState("");
+  const [closingNotes, setClosingNotes] = useState("");
+  const [closingRegister, setClosingRegister] = useState(false);
+  const [closeRegisterError, setCloseRegisterError] = useState("");
   const [hourlySales, setHourlySales] = useState<HourlySale[]>(() =>
     Array.from({ length: 24 }, (_, hour) => ({ hour, total: 0 }))
   );
 
   async function loadCashSession() {
-    if (!token) return;
-    const response = await apiRequest<{
-      session_id: number;
-      opening_amount: number;
-      opened_at: string;
-      opened_by_name: string;
-    } | null>("/daily-cuts/cash-register/current", { token });
+    if (!token) return null;
+    const response = await apiRequest<CashSession | null>("/daily-cuts/cash-register/current", { token });
     setCashSession(response);
+    return response;
   }
 
   async function loadToday() {
@@ -237,7 +257,8 @@ export function DailyCutPage() {
     }
   }
 
-  async function handleOpenCashRegister() {
+  // closePrevious: "Cerrar y abrir nueva" (the backend closes the stale session in the same transaction).
+  async function handleOpenCashRegister(closePrevious = false) {
     if (!token) return;
     const amount = parseFloat(openingInput);
     if (isNaN(amount) || amount < 0) {
@@ -250,14 +271,62 @@ export function DailyCutPage() {
       await apiRequest("/daily-cuts/cash-register/open", {
         method: "POST",
         token,
-        body: JSON.stringify({ opening_amount: amount })
+        body: JSON.stringify(closePrevious ? { opening_amount: amount, close_previous: true } : { opening_amount: amount })
       });
       setOpeningInput("");
       await loadCashSession();
     } catch (err) {
-      setSessionError(err instanceof Error ? err.message : "No fue posible abrir la caja");
+      if ((err as { status?: number })?.status === 409) {
+        // A session is already open (maybe not visible before): show it in the banner instead of an error.
+        const session = await loadCashSession().catch(() => null);
+        setSessionError(session ? "" : "Ya existe una caja abierta. Actualiza la página e intenta de nuevo.");
+      } else {
+        setSessionError(cashRegisterErrorMessage(err, "No fue posible abrir la caja"));
+      }
     } finally {
       setOpeningCash(false);
+    }
+  }
+
+  function openCloseRegisterDialog() {
+    setClosingAmountInput("");
+    setClosingNotes("");
+    setCloseRegisterError("");
+    setShowCloseRegister(true);
+  }
+
+  async function handleCloseCashRegister() {
+    if (!token) return;
+    const amountText = closingAmountInput.trim();
+    const amount = amountText === "" ? undefined : Number(amountText);
+    if (amount !== undefined && (!Number.isFinite(amount) || amount < 0)) {
+      setCloseRegisterError("Ingresa un monto válido (>= 0) o déjalo vacío");
+      return;
+    }
+    const notes = closingNotes.trim();
+    try {
+      setClosingRegister(true);
+      setCloseRegisterError("");
+      await apiRequest("/daily-cuts/cash-register/close", {
+        method: "POST",
+        token,
+        body: JSON.stringify({ ...(amount !== undefined ? { closing_amount: amount } : {}), ...(notes ? { notes } : {}) })
+      });
+      setShowCloseRegister(false);
+      setSessionError("");
+      await loadCashSession();
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 404 || status === 409) {
+        // Nothing left to close: refresh the banner and say why.
+        setShowCloseRegister(false);
+        setSessionError(cashRegisterErrorMessage(err, ""));
+        await loadCashSession().catch(() => {});
+      } else {
+        setCloseRegisterError(cashRegisterErrorMessage(err, "No fue posible cerrar la caja"));
+      }
+    } finally {
+      setClosingRegister(false);
     }
   }
 
@@ -330,15 +399,47 @@ export function DailyCutPage() {
       <div className="panel">
         {/* ── Sesión de caja ── */}
         <div className="info-card" style={{ marginBottom: "1rem" }}>
-          {cashSession ? (
-            <p style={{ margin: 0 }}>
-              <strong>Caja abierta</strong> — Fondo:{" "}
-              <strong>{currency(cashSession.opening_amount)}</strong>
-              {" | "}Abierta por: {cashSession.opened_by_name || "—"} a las{" "}
-              {new Date(cashSession.opened_at.endsWith("Z") ? cashSession.opened_at : cashSession.opened_at + "Z")
-                .toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}
-            </p>
-          ) : (
+          {cashSession ? (() => {
+            const stale = isStaleSession(cashSession.opened_at);
+            const openedDate = formatMexicoCityDate(sessionDate(cashSession.opened_at));
+            return (
+              <div style={{ display: "grid", gap: "0.6rem" }}>
+                {stale ? (
+                  <p className="warning-text" role="alert" style={{ margin: 0, fontWeight: 600 }}>
+                    ⚠️ La caja del {openedDate} sigue abierta. Ciérrala o cierra y abre una nueva para hoy.
+                  </p>
+                ) : null}
+                <p style={{ margin: 0 }}>
+                  <strong>Caja abierta</strong> — Fondo:{" "}
+                  <strong>{currency(cashSession.opening_amount)}</strong>
+                  {" | "}Abierta por: {cashSession.opened_by_name || "—"} el {openedDate} a las {formatSessionTime(cashSession.opened_at)}
+                </p>
+                <div className="inline-actions" style={{ alignItems: "center" }}>
+                  {stale ? (
+                    <>
+                      <input
+                        aria-label="Fondo inicial de la nueva caja"
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        placeholder="Fondo inicial ($0.00)"
+                        value={openingInput}
+                        onChange={(e) => setOpeningInput(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === "Enter") handleOpenCashRegister(true); }}
+                        style={{ width: 180, flex: "1 1 160px" }}
+                      />
+                      <button className="button" disabled={openingCash} onClick={() => handleOpenCashRegister(true)} type="button">
+                        {openingCash ? "Abriendo..." : "Cerrar y abrir nueva"}
+                      </button>
+                    </>
+                  ) : null}
+                  <button className="button ghost" disabled={openingCash} onClick={openCloseRegisterDialog} type="button">
+                    Cerrar caja
+                  </button>
+                </div>
+              </div>
+            );
+          })() : (
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.75rem" }}>
               <span className="muted">Caja no abierta</span>
               <input
@@ -351,7 +452,7 @@ export function DailyCutPage() {
                 onKeyDown={(e) => { if (e.key === "Enter") handleOpenCashRegister(); }}
                 style={{ width: 180 }}
               />
-              <button className="button" disabled={openingCash} onClick={handleOpenCashRegister} type="button">
+              <button className="button" disabled={openingCash} onClick={() => handleOpenCashRegister()} type="button">
                 {openingCash ? "Abriendo..." : "Abrir caja"}
               </button>
             </div>
@@ -824,6 +925,56 @@ export function DailyCutPage() {
             </button>
           </div>
           {cashCountSuccess ? <p className="success-text" style={{ marginTop: "0.5rem" }}>{cashCountSuccess}</p> : null}
+          {/* Optional follow-up: the count is already saved either way. */}
+          {cashCountSuccess && cashSession ? (
+            <div className="inline-actions" style={{ marginTop: "0.5rem" }}>
+              <button className="button ghost" onClick={() => { closeCashCount(); openCloseRegisterDialog(); }} type="button">
+                Cerrar también la caja
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    ) : null}
+
+    {showCloseRegister ? (
+      <div
+        className="modal-backdrop"
+        onClick={(e) => { if (e.target === e.currentTarget && !closingRegister) setShowCloseRegister(false); }}
+      >
+        <div aria-labelledby="close-register-title" aria-modal="true" className="modal-card" role="dialog" style={{ width: "min(420px, 96vw)" }}>
+          <h3 id="close-register-title">Cerrar caja</h3>
+          {cashSession ? (
+            <p className="muted">
+              Abierta por {cashSession.opened_by_name || "—"} el {formatMexicoCityDate(sessionDate(cashSession.opened_at))} a las{" "}
+              {formatSessionTime(cashSession.opened_at)} con fondo de {currency(cashSession.opening_amount)}.
+            </p>
+          ) : null}
+          <label>
+            Efectivo contado al cerrar (opcional)
+            <input
+              inputMode="decimal"
+              min={0}
+              onChange={(e) => setClosingAmountInput(e.target.value)}
+              placeholder="$0.00"
+              step="0.01"
+              type="number"
+              value={closingAmountInput}
+            />
+          </label>
+          <label>
+            Nota (opcional)
+            <textarea maxLength={500} onChange={(e) => setClosingNotes(e.target.value)} rows={3} value={closingNotes} />
+          </label>
+          {closeRegisterError ? <p className="error-text" role="alert">{closeRegisterError}</p> : null}
+          <div className="inline-actions">
+            <button className="button" disabled={closingRegister} onClick={handleCloseCashRegister} type="button">
+              {closingRegister ? "Cerrando..." : "Confirmar cierre"}
+            </button>
+            <button className="button ghost" disabled={closingRegister} onClick={() => setShowCloseRegister(false)} type="button">
+              Cancelar
+            </button>
+          </div>
         </div>
       </div>
     ) : null}

@@ -22,6 +22,8 @@ const MIN_VOID_REASON_LENGTH = 5;
 const INVENTORY_RESTOCK_MOVEMENT_TYPE = "inventory_restock";
 const INVENTORY_RESTOCK_CATEGORY = "Compra de inventario";
 const EXPENSE_CONCEPT_MAX_LENGTH = 180; // expenses.concept VARCHAR(180)
+// Same values as the rest of the system; "credit" waits for accounts payable.
+const TICKET_PAYMENT_METHODS = new Set(["cash", "card", "transfer"]);
 
 function round(value, scale) {
   const factor = 10 ** scale;
@@ -86,6 +88,11 @@ function parseConfirmBody(body) {
   const acknowledge = body.acknowledge_possible_duplicate;
   if (acknowledge !== undefined && typeof acknowledge !== "boolean") throw new ApiError(400, "acknowledge_possible_duplicate debe ser booleano");
 
+  // Missing = "cash": clients that predate the field keep working.
+  const paymentMethod = body.payment_method === undefined || body.payment_method === null ? "cash" : body.payment_method;
+  if (paymentMethod === "credit") throw new ApiError(400, "Las compras a crédito aún no están disponibles");
+  if (!TICKET_PAYMENT_METHODS.has(paymentMethod)) throw new ApiError(400, "payment_method debe ser cash, card o transfer");
+
   if (!Array.isArray(body.lines) || body.lines.length === 0) throw new ApiError(400, "El ticket necesita al menos una linea");
   if (body.lines.length > MAX_LINES) throw new ApiError(400, `El ticket admite como maximo ${MAX_LINES} lineas`);
 
@@ -118,7 +125,7 @@ function parseConfirmBody(body) {
   });
 
   const linesTotal = round(lines.reduce((sum, line) => sum + line.qty * line.unitCost, 0), 2);
-  return { imageSha256, supplierId, ticketDate: body.ticket_date, total, linesTotal, folio, acknowledgeDuplicate: acknowledge === true, lines };
+  return { imageSha256, supplierId, ticketDate: body.ticket_date, total, linesTotal, folio, acknowledgeDuplicate: acknowledge === true, paymentMethod, lines };
 }
 
 // Returns what the void needs to undo it: the pair's previous purchase_cost
@@ -330,7 +337,7 @@ async function confirmPurchaseTicket(actor, body) {
       `INSERT INTO expenses (
          business_id, concept, category, amount, date, notes, payment_method, updated_by, movement_type, metadata
        )
-       VALUES ($1, $2, $3, $4, $5, $6, 'cash', $7, $8, $9)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        RETURNING id, amount, date, movement_type`,
       [
         businessId,
@@ -339,6 +346,7 @@ async function confirmPurchaseTicket(actor, body) {
         input.total,
         expenseDate,
         reason,
+        input.paymentMethod,
         actor.id,
         INVENTORY_RESTOCK_MOVEMENT_TYPE,
         JSON.stringify({
@@ -351,6 +359,7 @@ async function confirmPurchaseTicket(actor, body) {
           line_count: input.lines.length,
           supplier_id: input.supplierId,
           supplier_name: supplier?.name || null,
+          payment_method: input.paymentMethod,
           restock_history_ids: restockHistoryIds
         })
       ]
@@ -373,7 +382,7 @@ async function confirmPurchaseTicket(actor, body) {
       total: input.total,
       lines_total: input.linesTotal,
       totals_match: input.total === input.linesTotal,
-      expense: { id: expenseId, amount: input.total, payment_method: "cash", date: expenseDate }
+      expense: { id: expenseId, amount: input.total, payment_method: input.paymentMethod, date: expenseDate }
     };
     await saveAuditLog({
       business_id: businessId,

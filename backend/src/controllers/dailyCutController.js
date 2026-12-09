@@ -68,12 +68,18 @@ const openCashRegisterValidation = [
   body("opening_amount").isFloat({ min: 0 }).withMessage("opening_amount debe ser >= 0"),
   body("branch_id").optional({ values: "falsy" }).isInt({ min: 1 }),
   body("notes").optional({ values: "falsy" }).trim(),
+  body("close_previous").optional({ values: "null" }).isBoolean({ strict: true }).withMessage("close_previous debe ser booleano"),
   validateRequest
 ];
 
 const openCashRegister = asyncHandler(async (req, res) => {
   const result = await dailyCutService.openCashRegister(req.body, req.user);
   res.status(201).json(result);
+});
+
+// closing_amount / notes are validated in the service (parseCloseCashRegisterPayload).
+const closeCashRegister = asyncHandler(async (req, res) => {
+  res.json(await dailyCutService.closeCashRegister(req.body, req.user));
 });
 
 const getCurrentSession = asyncHandler(async (req, res) => {
@@ -94,5 +100,6 @@ module.exports = {
   createManualCut,
   openCashRegisterValidation,
   openCashRegister,
+  closeCashRegister,
   getCurrentSession
 };

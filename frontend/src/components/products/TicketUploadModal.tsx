@@ -5,6 +5,7 @@ import type {
   TicketConfirmRequest,
   TicketConfirmResponse,
   TicketMatchMethod,
+  TicketPaymentMethod,
   TicketPreviewLine,
   TicketPreviewResponse,
   TicketProductRef,
@@ -14,7 +15,7 @@ import type {
 import { currency, formatDate } from "../../utils/format";
 import { getMexicoCityDateInputValue } from "../../utils/timezone";
 import { TicketCategoryPicker } from "./TicketCategoryPicker";
-import { type TicketConfirmSummary, TicketConfirmDialog } from "./TicketConfirmDialog";
+import { type TicketConfirmSummary, TicketConfirmDialog, ticketPaymentMethodLabel } from "./TicketConfirmDialog";
 import { TicketPurchasesList } from "./TicketPurchasesList";
 import { TicketVoidDialog } from "./TicketVoidDialog";
 import {
@@ -93,8 +94,11 @@ interface TicketDraft {
   // sigue mientras el usuario no lo edite.
   totalComputed: boolean;
   folio: string | null;
+  paymentMethod: TicketPaymentMethod;
   lines: DraftLine[];
 }
+
+const TICKET_PAYMENT_METHODS: TicketPaymentMethod[] = ["cash", "card", "transfer"];
 
 // Varias fotos del mismo ticket (una sola lectura).
 const MAX_PHOTOS = 5;
@@ -148,6 +152,7 @@ function buildDraft(response: TicketPreviewResponse, hideCosts: boolean): Ticket
     total: computeTotal ? String(computedTotal) : numberToInput(response.ticket.total),
     totalComputed: computeTotal,
     folio: response.ticket.folio,
+    paymentMethod: "cash",
     lines: response.lines.map((line) => {
       const options = line.match
         ? [{ product_id: line.match.product_id, name: line.match.name, sku: line.match.sku }]
@@ -252,6 +257,7 @@ function buildConfirmRequest(draft: TicketDraft, acknowledgeDuplicate: boolean):
     ticket_date: draft.date,
     total: Number(draft.total),
     folio: draft.folio,
+    payment_method: draft.paymentMethod,
     ...(acknowledgeDuplicate ? { acknowledge_possible_duplicate: true } : {}),
     lines: draft.lines.map((line) => (line.selection.kind === "product"
       ? { product_id: line.selection.product.product_id, new_product: null, qty: Number(line.qty), unit_cost: Number(line.unitCost) }
@@ -274,6 +280,7 @@ function buildConfirmSummary(draft: TicketDraft): TicketConfirmSummary {
     restockCount: restocked.size,
     total: Number(draft.total),
     linesTotal: linesTotalOf(draft),
+    paymentMethod: draft.paymentMethod,
     possibleDuplicateCount: draft.lines.filter((line) => duplicateOf(draft, line)).length
   };
 }
@@ -1221,7 +1228,28 @@ export function TicketUploadModal({ token, hideCosts, canConfirm, onClose }: Tic
                   ) : null}
                 </label>
               ) : null}
+              {canConfirm ? (
+                <label style={fieldStyle}>
+                  Método de pago
+                  <select
+                    onChange={(event) => setDraft({ ...draft, paymentMethod: event.target.value as TicketPaymentMethod })}
+                    value={draft.paymentMethod}
+                  >
+                    {TICKET_PAYMENT_METHODS.map((method) => (
+                      <option key={method} value={method}>{ticketPaymentMethodLabel(method)}</option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
             </div>
+
+            {/* Same 0.01 tolerance as the money rounding; the final dialog repeats it. */}
+            {canConfirm && !totalInvalid && draft.lines.length > 0 && Math.abs(Number(draft.total) - linesTotalOf(draft)) > 0.01 ? (
+              <p role="note" style={{ ...ticketWarningStyle, margin: 0 }}>
+                El total del ticket ({currency(Number(draft.total))}) y la suma de las líneas ({currency(linesTotalOf(draft))}) no coinciden.
+                Puede deberse a impuestos o descuentos. El egreso se registrará por el total del ticket.
+              </p>
+            ) : null}
 
             <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
               {draft.lines.length} {draft.lines.length === 1 ? "línea" : "líneas"}

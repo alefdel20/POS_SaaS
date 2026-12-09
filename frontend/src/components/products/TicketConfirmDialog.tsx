@@ -1,5 +1,13 @@
+import type { TicketPaymentMethod } from "../../types/purchaseTicket";
 import { currency, formatDate } from "../../utils/format";
+import { getPaymentMethodLabel } from "../../utils/uiLabels";
 import { TicketFacts, TicketSubDialog, ticketAlertStyle, ticketWarningStyle } from "./ticketUi";
+
+// Shared labels are lowercase ("efectivo"); here they start a field value.
+export function ticketPaymentMethodLabel(method: TicketPaymentMethod) {
+  const label = getPaymentMethodLabel(method);
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
 
 export interface TicketConfirmSummary {
   supplierName: string | null;
@@ -9,6 +17,7 @@ export interface TicketConfirmSummary {
   restockCount: number;
   total: number;
   linesTotal: number;
+  paymentMethod: TicketPaymentMethod;
   // Varias fotos: lineas que siguen marcadas como posible repetido entre fotos.
   possibleDuplicateCount: number;
 }
@@ -62,7 +71,8 @@ export function TicketConfirmDialog({
           { label: "Productos que se reabastecen", value: String(summary.restockCount) },
           { label: "Productos nuevos que se crearán", value: String(summary.newCount) },
           { label: "Total del ticket", value: currency(summary.total) },
-          { label: "Total de las líneas", value: currency(summary.linesTotal) }
+          { label: "Total de las líneas", value: currency(summary.linesTotal) },
+          { label: "Método de pago", value: ticketPaymentMethodLabel(summary.paymentMethod) }
         ]}
       />
       {difference !== 0 ? (
