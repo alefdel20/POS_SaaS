@@ -29,16 +29,36 @@ const TOOLS = [
   {
     type: "function",
     function: {
+      name: "getProductSales",
+      description: "Unidades vendidas de un producto (por nombre) en un día, rango o mes (zona horaria Ciudad de México); excluye canceladas. Úsala para preguntas como \"¿cuántas cocas vendí?\". Devuelve resumen_texto ya redactado con el total por unidad de venta y el detalle por presentación: úsalo tal cual y no recalcules. Para un solo día usa date, para un rango start_date y end_date, para un mes month y year. Sin fechas devuelve el mes actual.",
+      parameters: {
+        type: "object",
+        required: ["product_name"],
+        properties: {
+          product_name: { type: "string", description: "Nombre o parte del nombre del producto, en singular (ej. \"coca\"); cada palabra debe aparecer en el nombre" },
+          date: { type: "string", description: "Un solo día YYYY-MM-DD" },
+          start_date: { type: "string", description: "Fecha inicio YYYY-MM-DD; sin end_date se toma solo ese día" },
+          end_date: { type: "string", description: "Fecha fin YYYY-MM-DD (incluida)" },
+          month: { type: "integer", description: "Mes (1-12), alternativa a las fechas" },
+          year: { type: "integer", description: "Año (ej. 2026); con month. Sin year se usa el año actual" }
+        }
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
       name: "getTopProducts",
-      description: "Obtiene los productos más vendidos en un período",
+      description: "Ranking de los productos más vendidos (por unidades) en un día, rango o mes (zona horaria Ciudad de México); excluye canceladas. Para un solo día usa date, para un rango start_date y end_date, para un mes month y year. Sin fechas devuelve el mes actual.",
       parameters: {
         type: "object",
         properties: {
-          month: { type: "integer" },
-          year: { type: "integer" },
-          start_date: { type: "string" },
-          end_date: { type: "string" },
-          limit: { type: "integer", description: "Número de productos (default 5)" }
+          date: { type: "string", description: "Un solo día YYYY-MM-DD" },
+          start_date: { type: "string", description: "Fecha inicio YYYY-MM-DD; sin end_date se toma solo ese día" },
+          end_date: { type: "string", description: "Fecha fin YYYY-MM-DD (incluida)" },
+          month: { type: "integer", description: "Mes (1-12), alternativa a las fechas" },
+          year: { type: "integer", description: "Año (ej. 2026); con month. Sin year se usa el año actual" },
+          limit: { type: "integer", description: "Número de productos (default 10, máximo 20)" }
         }
       }
     }
@@ -223,11 +243,85 @@ async function getSalesByPeriod(args, businessId, actor) {
   };
 }
 
+const PRODUCT_SALES_DETAIL_LIMIT = 30;
+
+function formatQuantity(quantity, unit) {
+  const text = Number(quantity).toLocaleString("es-MX", { maximumFractionDigits: 3 });
+  return `${text} ${unit === "kg" || Number(quantity) === 1 ? unit : `${unit}s`}`;
+}
+
+// Unidades vendidas de un producto por nombre. Totales por unidad de venta en
+// el backend (nunca se suman piezas con kilos). Las líneas de kit (kit_id, sin
+// product_id) quedan fuera: sale_items no guarda sus componentes.
+async function getProductSales(args, businessId) {
+  const words = String(args.product_name ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return { error: "Falta product_name: pregúntale al usuario qué producto quiere consultar." };
+  const range = resolveSalesRange(args);
+  if (range.error) return { error: range.error };
+
+  const nameExpr = "COALESCE(p.name, NULLIF(si.product_name_snapshot, ''))";
+  const params = [Number(businessId), range.start, range.end];
+  const nameClauses = words.map((word) => {
+    params.push(`%${word.replace(/[\\%_]/g, "\\$&")}%`);
+    return `${nameExpr} ILIKE $${params.length}`;
+  });
+
+  const { rows } = await pool.query(
+    `SELECT ${nameExpr} AS name,
+            COALESCE(NULLIF(si.unidad_de_venta, ''), 'pieza') AS unit,
+            SUM(si.quantity) AS quantity
+     FROM sale_items si
+     JOIN sales s ON s.id = si.sale_id AND s.business_id = si.business_id
+     LEFT JOIN products p ON p.id = si.product_id AND p.business_id = si.business_id
+     WHERE si.business_id = $1
+       AND s.sale_date BETWEEN $2 AND $3
+       AND COALESCE(s.status, 'completed') <> 'cancelled'
+       AND si.kit_id IS NULL
+       AND ${nameClauses.join(" AND ")}
+     GROUP BY 1, 2
+     ORDER BY quantity DESC, name ASC`,
+    params
+  );
+
+  const searched = words.join(" ");
+  const period = range.start === range.end ? `El ${range.start}` : `Del ${range.start} al ${range.end}`;
+  const base = { fecha_inicio: range.start, fecha_fin: range.end, nombre_buscado: searched };
+  if (!rows.length) {
+    return {
+      ...base,
+      resumen_texto: `${period} no hay ventas (sin contar canceladas) de productos cuyo nombre contenga "${searched}". Si en el catálogo tiene otro nombre, pregunta al usuario cómo se llama.`,
+      total_por_unidad: {}
+    };
+  }
+
+  const totals = {};
+  for (const row of rows) {
+    totals[row.unit] = Math.round(((totals[row.unit] || 0) + Number(row.quantity)) * 1000) / 1000;
+  }
+  const detail = rows.slice(0, PRODUCT_SALES_DETAIL_LIMIT).map((row) => ({
+    producto: row.name,
+    unidad: row.unit,
+    cantidad: Number(row.quantity)
+  }));
+  const omitted = rows.length - detail.length;
+  const totalText = Object.entries(totals).map(([unit, qty]) => formatQuantity(qty, unit)).join(" y ");
+  const detailText = detail.map((d) => `${d.producto}: ${formatQuantity(d.cantidad, d.unidad)}`).join("; ");
+
+  return {
+    ...base,
+    resumen_texto: `${period} se vendieron ${totalText} de productos cuyo nombre contiene "${searched}" (sin contar canceladas). Detalle: ${detailText}` +
+      (omitted > 0 ? `; y ${omitted} producto(s) más incluidos en el total.` : "."),
+    total_por_unidad: totals,
+    detalle_por_presentacion: detail,
+    productos_no_listados: omitted,
+    instrucciones: "Responde con resumen_texto tal cual. No sumes cantidades de unidades distintas. No incluye piezas vendidas dentro de kits o combos."
+  };
+}
+
 async function getTopProducts(args, businessId) {
+  const range = resolveSalesRange(args);
+  if (range.error) return { error: range.error };
   const limit = Math.min(Number(args.limit) || 10, 20);
-  const period = buildPeriodClause(args, 2, "s.sale_date");
-  const params = [Number(businessId), ...period.params, limit];
-  const limitIdx = params.length;
 
   const { rows } = await pool.query(
     `SELECT p.name,
@@ -236,11 +330,13 @@ async function getTopProducts(args, businessId) {
      FROM sale_items si
      JOIN products p ON p.id = si.product_id AND p.business_id = si.business_id
      JOIN sales s ON s.id = si.sale_id AND s.business_id = si.business_id
-     WHERE si.business_id = $1 AND ${period.clause}
+     WHERE si.business_id = $1
+       AND s.sale_date BETWEEN $2 AND $3
+       AND COALESCE(s.status, 'completed') <> 'cancelled'
      GROUP BY p.id, p.name
      ORDER BY quantity DESC
-     LIMIT $${limitIdx}`,
-    params
+     LIMIT $4`,
+    [Number(businessId), range.start, range.end, limit]
   );
 
   return rows.map((r) => ({
@@ -496,6 +592,7 @@ async function executeTool(toolName, args, businessId, userId = null, actor = nu
   try {
     switch (toolName) {
       case "getSalesByPeriod":   return await getSalesByPeriod(args, businessId, actor);
+      case "getProductSales":    return await getProductSales(args, businessId);
       case "getTopProducts":     return await getTopProducts(args, businessId);
       case "getClientBalance":   return await getClientBalance(args, businessId);
       case "getSupplierInfo":    return await getSupplierInfo(args, businessId);

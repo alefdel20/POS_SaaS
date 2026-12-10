@@ -109,12 +109,147 @@ test("buildSystemPrompt: getSalesByPeriod obligatorio para hoy y ayer, sin cifra
 
   const rule = lines.findIndex((line) => line.startsWith("- VENTAS:"));
   assert.ok(rule > 0);
-  assert.match(lines[rule], /incluidos hoy \(2026-10-19\) y ayer \(2026-10-18\), DEBE llamar a la herramienta getSalesByPeriod antes de responder/);
+  assert.match(lines[rule], /incluidos hoy \(2026-10-19\) y ayer \(2026-10-18\), DEBE llamar a una herramienta antes de responder/);
+  assert.match(lines[rule], /dinero y número de ventas .* -> getSalesByPeriod/);
+  assert.match(lines[rule], /unidades vendidas de un producto .* -> getProductSales, con el nombre en singular/);
+  assert.match(lines[rule], /ranking o producto más vendido -> getTopProducts/);
+  assert.match(lines[rule], /"Del viernes pasado a la fecha" es de ese viernes a hoy, ambos incluidos/);
+  assert.doesNotMatch(prompt, /usa siempre getSalesByPeriod/);
   assert.match(lines[rule], /nunca respondas una cifra de ventas, ni "0 ventas", sin haber llamado la herramienta/);
   assert.match(lines[rule + 1], /reporta numero_de_ventas y total_cobrado_en_el_periodo tal cual vienen\. NO calcules, sumes, restes ni infieras desgloses/);
 
   const contextRule = lines.find((line) => line.includes("usa el contexto anterior"));
-  assert.equal(contextRule, "- Si el usuario pregunta sobre inventario, clientes, proveedores o gastos, usa el contexto anterior; para cifras de ventas usa siempre getSalesByPeriod.");
+  assert.equal(contextRule, "- Si el usuario pregunta sobre inventario, clientes, proveedores o gastos, usa el contexto anterior; para cifras de ventas usa la herramienta que indica la regla VENTAS.");
+});
+
+test("buildSystemPrompt: lista los 7 días anteriores con su día de la semana", () => {
+  const lines = buildSystemPrompt({ role: "admin" }, {}, MONDAY_MORNING).split("\n");
+  const start = lines.findIndex((line) => line.startsWith("7 días anteriores"));
+  assert.ok(start > 0);
+  assert.deepEqual(lines.slice(start + 1, start + 8), [
+    "  domingo 2026-10-18 (ayer)",
+    "  sábado 2026-10-17",
+    "  viernes 2026-10-16",
+    "  jueves 2026-10-15",
+    "  miércoles 2026-10-14",
+    "  martes 2026-10-13",
+    "  lunes 2026-10-12"
+  ]);
+});
+
+// ---- getProductSales / getTopProducts ----
+
+test("getProductSales: filtra por negocio, excluye canceladas y kits, rango de fechas incluido", async () => {
+  const queries = mockPool([{ name: "Coca-Cola 600 ml", unit: "pieza", quantity: "12" }]);
+  const result = await executeTool("getProductSales", { product_name: "Coca", start_date: "2026-10-16", end_date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+
+  assert.equal(queries.length, 1);
+  const { sql, params } = queries[0];
+  assert.deepEqual(params, [7, "2026-10-16", "2026-10-19", "%coca%"]);
+  assert.match(sql, /si\.business_id = \$1/);
+  assert.match(sql, /JOIN sales s ON s\.id = si\.sale_id AND s\.business_id = si\.business_id/);
+  assert.match(sql, /LEFT JOIN products p ON p\.id = si\.product_id AND p\.business_id = si\.business_id/);
+  assert.match(sql, /s\.sale_date BETWEEN \$2 AND \$3/);
+  assert.match(sql, /COALESCE\(s\.status, 'completed'\) <> 'cancelled'/);
+  assert.match(sql, /si\.kit_id IS NULL/);
+  assert.match(sql, /COALESCE\(p\.name, NULLIF\(si\.product_name_snapshot, ''\)\) ILIKE \$4/);
+
+  assert.equal(result.fecha_inicio, "2026-10-16");
+  assert.equal(result.fecha_fin, "2026-10-19");
+  assert.deepEqual(result.total_por_unidad, { pieza: 12 });
+  assert.equal(
+    result.resumen_texto,
+    "Del 2026-10-16 al 2026-10-19 se vendieron 12 piezas de productos cuyo nombre contiene \"coca\" (sin contar canceladas). Detalle: Coca-Cola 600 ml: 12 piezas."
+  );
+});
+
+test("getProductSales: aislamiento por business_id (usa el del actor, no uno de los argumentos)", async () => {
+  const queries = mockPool([]);
+  await executeTool("getProductSales", { product_name: "coca", business_id: 99, date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  assert.equal(queries[0].params[0], 7);
+  assert.ok(!queries[0].params.includes(99));
+});
+
+test("getProductSales: varias presentaciones suman en la misma unidad", async () => {
+  mockPool([
+    { name: "Coca-Cola 600 ml", unit: "pieza", quantity: "10" },
+    { name: "Coca-Cola 2 L", unit: "pieza", quantity: "4" },
+    { name: "Coca-Cola Light 355 ml", unit: "pieza", quantity: "1" }
+  ]);
+  const result = await executeTool("getProductSales", { product_name: "coca", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+
+  assert.deepEqual(result.total_por_unidad, { pieza: 15 });
+  assert.equal(result.detalle_por_presentacion.length, 3);
+  assert.equal(
+    result.resumen_texto,
+    "El 2026-10-19 se vendieron 15 piezas de productos cuyo nombre contiene \"coca\" (sin contar canceladas). " +
+    "Detalle: Coca-Cola 600 ml: 10 piezas; Coca-Cola 2 L: 4 piezas; Coca-Cola Light 355 ml: 1 pieza."
+  );
+});
+
+test("getProductSales: unidades mixtas nunca se suman entre sí", async () => {
+  mockPool([
+    { name: "Queso Oaxaca", unit: "kg", quantity: "2.5" },
+    { name: "Queso Oaxaca", unit: "kg", quantity: "0.25" },
+    { name: "Queso panela pieza", unit: "pieza", quantity: "3" }
+  ]);
+  const result = await executeTool("getProductSales", { product_name: "queso", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+
+  assert.deepEqual(result.total_por_unidad, { kg: 2.75, pieza: 3 });
+  assert.match(result.resumen_texto, /se vendieron 2\.75 kg y 3 piezas de productos/);
+});
+
+test("getProductSales: sin coincidencias dice qué nombre se buscó", async () => {
+  mockPool([]);
+  const result = await executeTool("getProductSales", { product_name: "  Pepsi   Light ", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  assert.equal(result.nombre_buscado, "pepsi light");
+  assert.deepEqual(result.total_por_unidad, {});
+  assert.equal(
+    result.resumen_texto,
+    "El 2026-10-19 no hay ventas (sin contar canceladas) de productos cuyo nombre contenga \"pepsi light\". Si en el catálogo tiene otro nombre, pregunta al usuario cómo se llama."
+  );
+});
+
+test("getProductSales: cada palabra es un filtro y % _ \\ se escapan", async () => {
+  const queries = mockPool([]);
+  await executeTool("getProductSales", { product_name: "coca 100%_light\\", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  assert.deepEqual(queries[0].params.slice(3), ["%coca%", "%100\\%\\_light\\\\%"]);
+  assert.match(queries[0].sql, /ILIKE \$4 AND .* ILIKE \$5/);
+});
+
+test("getProductSales: rechaza nombre vacío y fechas inválidas sin consultar", async () => {
+  const queries = mockPool([]);
+  for (const args of [{}, { product_name: "   " }, { product_name: "coca", start_date: "2026-10-20", end_date: "2026-10-16" }]) {
+    const result = await executeTool("getProductSales", args, 7, ADMIN.id, ADMIN);
+    assert.ok(result.error, JSON.stringify(args));
+  }
+  assert.equal(queries.length, 0);
+});
+
+test("getProductSales: más de 30 productos recorta el detalle pero el total incluye todos", async () => {
+  mockPool(Array.from({ length: 35 }, (_, i) => ({ name: `Refresco ${i + 1}`, unit: "pieza", quantity: "2" })));
+  const result = await executeTool("getProductSales", { product_name: "refresco", month: 10, year: 2026 }, 7, ADMIN.id, ADMIN);
+  assert.equal(result.detalle_por_presentacion.length, 30);
+  assert.equal(result.productos_no_listados, 5);
+  assert.deepEqual(result.total_por_unidad, { pieza: 70 });
+  assert.match(result.resumen_texto, /^Del 2026-10-01 al 2026-10-31 se vendieron 70 piezas/);
+  assert.match(result.resumen_texto, /; y 5 producto\(s\) más incluidos en el total\.$/);
+});
+
+test("getTopProducts: excluye canceladas y usa el rango resuelto", async () => {
+  const queries = mockPool([{ name: "Coca-Cola 600 ml", quantity: "3", revenue: "60" }]);
+  const result = await executeTool("getTopProducts", { date: "2026-10-16" }, 7, ADMIN.id, ADMIN);
+  assert.deepEqual(queries[0].params, [7, "2026-10-16", "2026-10-16", 10]);
+  assert.match(queries[0].sql, /COALESCE\(s\.status, 'completed'\) <> 'cancelled'/);
+  assert.deepEqual(result, [{ name: "Coca-Cola 600 ml", quantity: 3, revenue: 60 }]);
+});
+
+test("getBusinessContext: 'Más vendidos hoy' excluye canceladas", async () => {
+  const queries = mockPool([]);
+  await getBusinessContext(7, null);
+  const top = queries.find((q) => /SUM\(si\.quantity\) AS total_qty/.test(q.sql));
+  assert.ok(top);
+  assert.match(top.sql, /COALESCE\(s\.status, 'completed'\) <> 'cancelled'/);
 });
 
 test("buildSystemPrompt: 'ayer' cruza correctamente el inicio de mes y de año", () => {

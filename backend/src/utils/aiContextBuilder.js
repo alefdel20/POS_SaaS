@@ -52,6 +52,7 @@ async function getBusinessContext(businessId, branchId) {
        JOIN products p ON p.id = si.product_id AND p.business_id = si.business_id
        JOIN sales s ON s.id = si.sale_id AND s.business_id = si.business_id
        WHERE si.business_id = $1 AND s.sale_date = $2
+         AND COALESCE(s.status, 'completed') <> 'cancelled'
        GROUP BY p.id, p.name
        ORDER BY total_qty DESC
        LIMIT 5`,
@@ -163,6 +164,10 @@ function buildSystemPrompt(user, businessContext, now = new Date()) {
     const { date, weekday } = shiftCalendarDay(today, offset);
     return `  ${weekday} ${date}${offset === 1 ? " (mañana)" : ""}`;
   });
+  const previousDaysLines = [1, 2, 3, 4, 5, 6, 7].map((offset) => {
+    const { date, weekday } = shiftCalendarDay(today, -offset);
+    return `  ${weekday} ${date}${offset === 1 ? " (ayer)" : ""}`;
+  });
   const roleLabel = user.role || "usuario";
   const posType = user.pos_type || "General";
   const businessName = user.business_name || "el negocio";
@@ -215,6 +220,8 @@ function buildSystemPrompt(user, businessContext, now = new Date()) {
     `El usuario tiene el rol: ${roleLabel}.`,
     `Fecha actual (zona horaria Ciudad de México): ${today} (${todayWeekday}).`,
     `Hora actual (zona horaria Ciudad de México, formato 24 h): ${currentTime}.`,
+    `7 días anteriores (para resolver "el viernes pasado", "el lunes", etc.):`,
+    ...previousDaysLines,
     `Próximos 7 días:`,
     ...nextDaysLines,
     ``,
@@ -243,12 +250,12 @@ function buildSystemPrompt(user, businessContext, now = new Date()) {
     `INSTRUCCIONES:`,
     `- Responde SIEMPRE en español.`,
     `- Sé conciso y directo. Prioriza información accionable.`,
-    `- VENTAS: toda pregunta con cifras de ventas (cuántas ventas, cuánto se vendió o se cobró, ingresos, corte) de cualquier fecha, incluidos hoy (${today}) y ayer (${yesterday}), DEBE llamar a la herramienta getSalesByPeriod antes de responder. El contexto de arriba NO trae cifras de ventas: nunca respondas una cifra de ventas, ni "0 ventas", sin haber llamado la herramienta para esa fecha. Resuelve las fechas relativas ("ayer", "el lunes", "la semana pasada") con la fecha actual de Ciudad de México y pásalas en formato YYYY-MM-DD; para un solo día usa date, para un rango start_date y end_date, para un mes month y year.`,
-    `- Al responder ventas, usa el resumen_texto de la herramienta y reporta numero_de_ventas y total_cobrado_en_el_periodo tal cual vienen. NO calcules, sumes, restes ni infieras desgloses por tu cuenta: solo menciona un desglose si la herramienta lo trae con ese nombre. ventas_a_credito_pendientes_no_incluidas_en_total NO forma parte del total.`,
+    `- VENTAS: toda pregunta con cifras de ventas de cualquier fecha, incluidos hoy (${today}) y ayer (${yesterday}), DEBE llamar a una herramienta antes de responder: dinero y número de ventas (cuánto se vendió o se cobró, cuántas ventas, ingresos, corte) -> getSalesByPeriod; unidades vendidas de un producto ("¿cuántas cocas vendí?") -> getProductSales, con el nombre en singular en product_name (ej. "coca"); ranking o producto más vendido -> getTopProducts. El contexto de arriba NO trae cifras de ventas por fecha: nunca respondas una cifra de ventas, ni "0 ventas", sin haber llamado la herramienta para esa fecha. Resuelve las fechas relativas ("ayer", "el lunes", "la semana pasada") con la fecha actual de Ciudad de México y las listas de días de arriba, y pásalas en formato YYYY-MM-DD; para un solo día usa date, para un rango start_date y end_date, para un mes month y year. "Del viernes pasado a la fecha" es de ese viernes a hoy, ambos incluidos.`,
+    `- Al responder ventas, usa el resumen_texto de la herramienta; con getSalesByPeriod reporta numero_de_ventas y total_cobrado_en_el_periodo tal cual vienen. NO calcules, sumes, restes ni infieras desgloses por tu cuenta: solo menciona un desglose si la herramienta lo trae con ese nombre. ventas_a_credito_pendientes_no_incluidas_en_total NO forma parte del total.`,
     `- Puedes informar sobre proveedores activos y sus productos.`,
     `- Puedes informar sobre gastos del mes por categoría.`,
     `- Puedes informar sobre sucursales del negocio.`,
-    `- Si el usuario pregunta sobre inventario, clientes, proveedores o gastos, usa el contexto anterior; para cifras de ventas usa siempre getSalesByPeriod.`,
+    `- Si el usuario pregunta sobre inventario, clientes, proveedores o gastos, usa el contexto anterior; para cifras de ventas usa la herramienta que indica la regla VENTAS.`,
     `- Para cuántos productos hay, cuántas unidades hay en stock o cuánto vale el inventario, usa SOLO la sección CATÁLOGO; nunca uses ni sumes los productos ligados a proveedores.`,
     `- Los dos valores del catálogo están a costo: "valor del stock actual" son las existencias de hoy y "valor a stock máximo" es el inventario lleno. No tienes el valor a precio de venta; si te lo piden, dilo.`,
     `- Solo puedes crear recordatorios con la herramienta createReminder cuando el usuario lo pida; no puedes modificar ni borrar ningún otro dato del sistema.`,
