@@ -42,3 +42,15 @@ test("monto distinto: amount_mismatch (tolerancia menor a un centavo)", () => {
   assert.equal(evaluateChargeVerification({ ...CHARGE, amount: null }, { expectedCustomerId: "cus_abc", expectedAmount: 349 }).reason, "amount_mismatch");
   assert.equal(evaluateChargeVerification({ ...CHARGE, amount: 349.004 }, { expectedCustomerId: "cus_abc", expectedAmount: 349 }).ok, true);
 });
+
+test("reembolso total: charge_refunded solo despues de cliente y monto (nunca por un cargo ajeno)", () => {
+  const refunded = { ...CHARGE, refunded: true, refunded_amount: 349 };
+  assert.deepEqual(evaluateChargeVerification(refunded, { expectedCustomerId: "cus_abc", expectedAmount: 349 }), { ok: false, reason: "charge_refunded" });
+  assert.equal(evaluateChargeVerification(refunded, { expectedCustomerId: "cus_abc", expectedAmount: null }).reason, "charge_refunded");
+  assert.equal(evaluateChargeVerification(refunded, { expectedCustomerId: "cus_otro", expectedAmount: 349 }).reason, "customer_mismatch");
+  assert.equal(evaluateChargeVerification(refunded, { expectedCustomerId: null, expectedAmount: 349 }).reason, "missing_expected_customer");
+  assert.equal(evaluateChargeVerification(refunded, { expectedCustomerId: "cus_abc", expectedAmount: 10 }).reason, "amount_mismatch");
+  assert.equal(evaluateChargeVerification({ ...refunded, status: "cancelled" }, { expectedCustomerId: "cus_abc", expectedAmount: 349 }).reason, "status_not_completed");
+  // partial refund still passes
+  assert.equal(evaluateChargeVerification({ ...CHARGE, refunded: false, refunded_amount: 100 }, { expectedCustomerId: "cus_abc", expectedAmount: 349 }).ok, true);
+});

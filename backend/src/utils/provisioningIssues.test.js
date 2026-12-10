@@ -57,6 +57,16 @@ test("no son casos: pending sin suscripcion, provisioned, failed sin cargo ni su
   assert.equal(classifyProvisioningIssue({ status: "failed", has_subscription: false, has_charge_id: false }, NOW, 15, 3), null);
 });
 
+test("charge_refunded no es caso; charge_after_refund si sale y nunca es reintentable", () => {
+  const base = { status: "failed", has_subscription: true, provision_attempts: 0, updated_at: minutesAgo(5) };
+  assert.equal(classifyProvisioningIssue({ ...base, has_charge_id: true, failure_reason: "charge_refunded" }, NOW, 15, 3), null);
+  assert.equal(classifyProvisioningIssue({ ...base, has_charge_id: false, failure_reason: "charge_refunded" }, NOW, 15, 3), null);
+  assert.deepEqual(classifyProvisioningIssue({ ...base, has_charge_id: true, failure_reason: "charge_after_refund" }, NOW, 15, 3), { category: "provisioning_failed", retryable: false });
+  assert.deepEqual(classifyProvisioningIssue({ ...base, has_charge_id: false, failure_reason: "charge_after_refund" }, NOW, 15, 3), { category: "failed_unverified", retryable: false });
+  // a pending row is still classified as before
+  assert.equal(classifyProvisioningIssue({ status: "pending", has_subscription: true, has_charge_id: false, failure_reason: "charge_refunded", updated_at: minutesAgo(16) }, NOW, 15, 3).category, "stuck_pending");
+});
+
 test("acepta las columnas openpay_* crudas en lugar de los booleanos", () => {
   const row = { status: "failed", openpay_charge_id: "tr_1", openpay_subscription_id: "sub_1", failure_reason: "x" };
   assert.equal(classifyProvisioningIssue(row, NOW, 15, 3).category, "provisioning_failed");

@@ -257,8 +257,6 @@ async function verifyCharge(chargeId, { customerId = null } = {}) {
 function evaluateChargeVerification(charge, { expectedCustomerId, expectedAmount } = {}) {
   if (!charge || !charge.id) return { ok: false, reason: "charge_not_found" };
   if (charge.status !== "completed") return { ok: false, reason: "status_not_completed" };
-  // Fully refunded: never provisions a business nor extends a subscription.
-  if (charge.refunded === true) return { ok: false, reason: "charge_refunded" };
   if (!expectedCustomerId) return { ok: false, reason: "missing_expected_customer" };
   if (charge.customerId !== String(expectedCustomerId)) return { ok: false, reason: "customer_mismatch" };
   if (expectedAmount !== undefined && expectedAmount !== null) {
@@ -267,6 +265,9 @@ function evaluateChargeVerification(charge, { expectedCustomerId, expectedAmount
       return { ok: false, reason: "amount_mismatch" };
     }
   }
+  // Fully refunded: never provisions a business nor extends a subscription. Checked last so
+  // charge_refunded always means "this customer's charge, refunded" (callers mark the row on it).
+  if (charge.refunded === true) return { ok: false, reason: "charge_refunded" };
   return { ok: true, reason: null };
 }
 

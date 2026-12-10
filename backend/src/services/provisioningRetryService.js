@@ -47,21 +47,26 @@ async function readRow(orderId, db) {
   return rows[0] || null;
 }
 
-// Same welcome email the webhook sends after a fresh provisioning.
-async function sendWelcome(row) {
+// Same welcome email the webhook sends after a fresh provisioning. sendWelcomeEmail
+// never throws and returns whether it was sent; a failure is left in audit_logs.
+async function sendWelcome(row, businessId) {
+  let sent = false;
   try {
-    await emailService.sendWelcomeEmail(row.email, {
+    sent = (await emailService.sendWelcomeEmail(row.email, {
       ownerName: row.owner_name,
       businessName: row.business_name,
       email: row.email,
       planName: row.plan_name,
       amount: row.amount
-    });
-    return true;
+    })) === true;
   } catch {
-    console.error(`[PROVISIONING-RETRY] Welcome email failed for order_id=${row.order_id}`);
-    return false;
+    sent = false;
   }
+  if (!sent) {
+    console.error(`[PROVISIONING-RETRY] Welcome email failed for order_id=${row.order_id}`);
+    await paymentProvisioningService.recordWelcomeEmailFailure(businessId, row.order_id, "retry");
+  }
+  return sent;
 }
 
 // Returns { status, body } for the route.
@@ -98,6 +103,14 @@ async function retryProvisioning(orderId, body, { env = process.env, db = pool }
     return { status: 200, body: { result: "already_provisioned", welcome_email_sent: false, business_id: row.provisioned_business_id ?? null } };
   }
   if (!decision.ok) {
+    if (decision.reason === "charge_refunded") {
+      // Terminal: the charge that paid it was refunded (same mark as the webhook).
+      try {
+        await paymentProvisioningService.markOnboardingRefunded(orderId, verification.chargeId, ["pending", "failed"]);
+      } catch {
+        console.error(`[PROVISIONING-RETRY] Could not mark refunded: order_id=${orderId}`);
+      }
+    }
     console.warn(`[PROVISIONING-RETRY] Rejected: order_id=${orderId}, reason=${decision.reason}`);
     return { status: decision.status, body: { error: decision.reason } };
   }
@@ -135,7 +148,7 @@ async function retryProvisioning(orderId, body, { env = process.env, db = pool }
   }
   const businessId = result?.business?.id ?? null;
   // Welcome email only for a NEW business (never for linked or reactivated).
-  const welcomeSent = result?.created === true ? await sendWelcome(row) : false;
+  const welcomeSent = result?.created === true ? await sendWelcome(row, businessId) : false;
   console.info(`[PROVISIONING-RETRY] Done: order_id=${orderId}, result=${result?.linked ? "linked" : "provisioned"}`);
   return {
     status: 200,

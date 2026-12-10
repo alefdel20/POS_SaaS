@@ -10,7 +10,8 @@ const DETERMINISTIC_FAILURES = [
   /already exists/i,
   /invalid pos_type/i,
   /amount[_ ]mismatch/i,
-  /customer[_ ]mismatch/i
+  /customer[_ ]mismatch/i,
+  /charge_after_refund/i
 ];
 
 function maxProvisioningAttempts(env = process.env) {
@@ -63,6 +64,8 @@ function classifyProvisioningIssue(row, now, staleMinutes, maxAttempts) {
   const hasSubscription = row.has_subscription ?? Boolean(row.openpay_subscription_id);
   const attempts = Number(row.provision_attempts || 0);
 
+  // Refunded charge: terminal, nothing to fix (charge_after_refund still shows).
+  if (row.status === "failed" && row.failure_reason === "charge_refunded") return null;
   if (row.status === "failed" && hasCharge) {
     const deterministic = DETERMINISTIC_FAILURES.some((pattern) => pattern.test(String(row.failure_reason || "")));
     return { category: "provisioning_failed", retryable: !deterministic && attempts < maxAttempts };

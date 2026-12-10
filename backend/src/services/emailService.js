@@ -24,6 +24,7 @@ function getFrontendUrl() { return process.env.FRONTEND_URL || "http://localhost
 // Called after a business is automatically provisioned following a payment.
 // data: { businessName, ownerName, email, tempPassword }
 // Never throws — email failure must never crash the onboarding flow.
+// Returns true when the customer email was sent, false otherwise.
 // ---------------------------------------------------------------------------
 
 async function sendWelcomeEmail(to, data = {}) {
@@ -100,6 +101,7 @@ async function sendWelcomeEmail(to, data = {}) {
     `Por seguridad, te recomendamos cambiar tu contraseña en tu primer inicio de sesión.`
   ].filter((l) => l !== undefined).join("\n");
 
+  let sent = false;
   try {
     const transporter = createTransporter();
     await transporter.sendMail({
@@ -110,11 +112,23 @@ async function sendWelcomeEmail(to, data = {}) {
       text
     });
     console.info(`[EMAIL] Welcome email sent for business "${businessName}"`);
+    sent = true;
   } catch (error) {
     console.error("[EMAIL] Error sending welcome email:", error.message);
   }
 
-  // Notificación interna de nueva compra
+  await sendAdminPurchaseNotification(to, { email, planName, amount });
+  return sent;
+}
+
+// ---------------------------------------------------------------------------
+// sendAdminPurchaseNotification
+// Internal "Nueva compra" notice. Sent with every welcome email and on its own for
+// reactivations (the customer gets only the reactivation email). Never throws.
+// ---------------------------------------------------------------------------
+
+async function sendAdminPurchaseNotification(to, { email = "", planName = "", amount = "" } = {}) {
+  const EMAIL_FROM = getEmailFrom();
   try {
     const transporter = createTransporter();
     const fecha = new Date().toLocaleString("es-MX", { timeZone: "America/Mexico_City" });
@@ -693,6 +707,7 @@ async function sendReactivationEmail(to, data = {}) {
 
 module.exports = {
   sendWelcomeEmail,
+  sendAdminPurchaseNotification,
   sendTrialWelcomeEmail,
   sendPaymentFailedEmail,
   sendPaymentConfirmationEmail,

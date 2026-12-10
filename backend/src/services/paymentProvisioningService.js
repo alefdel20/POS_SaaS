@@ -579,6 +579,76 @@ async function markOnboardingFailed(orderId, reason = "") {
 }
 
 // ---------------------------------------------------------------------------
+// markOnboardingRefunded
+// The charge that paid this signup was fully refunded: terminal 'failed' with
+// reason charge_refunded (no email, no provisioning). Stores the charge id if none.
+// Never overwrites charge_after_refund (a newer paid charge needs a human).
+// ---------------------------------------------------------------------------
+
+async function markOnboardingRefunded(orderId, chargeId, statuses = ["pending"]) {
+  const { rowCount } = await pool.query(
+    `UPDATE pending_onboardings
+     SET status = 'failed',
+         failure_reason = 'charge_refunded',
+         openpay_charge_id = COALESCE(openpay_charge_id, $2),
+         updated_at = NOW()
+     WHERE order_id = $1
+       AND status = ANY($3::text[])
+       AND failure_reason IS DISTINCT FROM 'charge_after_refund'`,
+    [String(orderId), chargeId ? String(chargeId) : null, statuses]
+  );
+  if (rowCount) console.warn(`[PROVISIONING] Marked failed: order_id=${orderId}, reason=charge_refunded`);
+  return rowCount > 0;
+}
+
+// ---------------------------------------------------------------------------
+// markOnboardingChargeAfterRefund
+// A verified charge arrived for a row already failed as charge_refunded: no
+// provisioning; reason charge_after_refund so it shows again in provisioning issues
+// (not retryable automatically). The new charge id replaces the refunded one, so a
+// manual retry verifies the charge that is actually paid.
+// ---------------------------------------------------------------------------
+
+async function markOnboardingChargeAfterRefund(orderId, chargeId) {
+  const { rowCount } = await pool.query(
+    `UPDATE pending_onboardings
+     SET failure_reason = 'charge_after_refund',
+         openpay_charge_id = $2,
+         updated_at = NOW()
+     WHERE order_id = $1 AND status = 'failed' AND failure_reason = 'charge_refunded'`,
+    [String(orderId), String(chargeId)]
+  );
+  if (rowCount) console.warn(`[PROVISIONING] Charge after refund: order_id=${orderId}, not provisioned`);
+  return rowCount > 0;
+}
+
+// ---------------------------------------------------------------------------
+// recordWelcomeEmailFailure
+// Leaves a failed welcome email in audit_logs (order_id only, no personal data),
+// so it does not live only in the server log. Never throws.
+// ---------------------------------------------------------------------------
+
+async function recordWelcomeEmailFailure(businessId, orderId, source) {
+  try {
+    const { saved } = await saveAuditLog({
+      business_id: businessId,
+      usuario_id: null,
+      modulo: "onboarding",
+      accion: "welcome_email_failed",
+      entidad_tipo: "business",
+      entidad_id: businessId,
+      detalle_anterior: {},
+      detalle_nuevo: { order_id: String(orderId), source },
+      motivo: "Welcome email could not be sent",
+      metadata: { order_id: String(orderId), source }
+    }, { strict: false });
+    if (!saved) throw new Error("not saved");
+  } catch {
+    console.error(`[PROVISIONING] Could not audit welcome email failure for order_id=${orderId}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // getPendingOnboarding
 // Simple lookup by order_id. Returns null if not found.
 // ---------------------------------------------------------------------------
@@ -614,5 +684,8 @@ module.exports = {
   createPendingOnboarding,
   provisionBusinessFromOnboarding,
   markOnboardingFailed,
+  markOnboardingRefunded,
+  markOnboardingChargeAfterRefund,
+  recordWelcomeEmailFailure,
   getPendingOnboarding
 };

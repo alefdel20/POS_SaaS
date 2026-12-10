@@ -16,9 +16,12 @@ const {
   createPendingOnboarding,
   provisionBusinessFromOnboarding,
   markOnboardingFailed,
+  markOnboardingRefunded,
+  markOnboardingChargeAfterRefund,
+  recordWelcomeEmailFailure,
   getPendingOnboarding
 } = require("../services/paymentProvisioningService");
-const { sendWelcomeEmail, sendPaymentConfirmationEmail, sendCancellationEmail, sendReactivationEmail } = require("../services/emailService");
+const { sendWelcomeEmail, sendAdminPurchaseNotification, sendPaymentConfirmationEmail, sendCancellationEmail, sendReactivationEmail } = require("../services/emailService");
 
 // URL for the n8n workflow that sends the welcome email after a business is provisioned.
 // Override per environment via N8N_WELCOME_EMAIL_URL.
@@ -497,6 +500,15 @@ const handleWebhook = asyncHandler(async (req, res) => {
           `openpay_status=${verifiedCharge?.status || "-"}, openpay_amount=${verifiedCharge?.amount ?? "-"}, ` +
           `expected_amount=${failed.expected.expectedAmount ?? "-"}`
         );
+        // charge_refunded is only reported after customer and amount matched the signup
+        // (expectations[0]): close the row so it is not left as stuck_pending. Same response.
+        if (failed.result.reason === "charge_refunded" && pendingOnboarding && failed.expected === expectations[0]) {
+          try {
+            await markOnboardingRefunded(pendingOnboarding.order_id, transaction.id, ["pending"]);
+          } catch {
+            console.error(`[OPENPAY-WEBHOOK] Could not mark refunded: order_id=${pendingOnboarding.order_id}`);
+          }
+        }
         return res.status(200).json({ received: true, warning: "charge_not_verified" });
       }
 
@@ -520,6 +532,17 @@ const handleWebhook = asyncHandler(async (req, res) => {
           );
         } catch {
           console.error(`[OPENPAY-WEBHOOK] Could not store charge id for order_id=${pendingOnboarding.order_id}`);
+        }
+      }
+
+      // Verified charge for a signup already closed as refunded: never provisions
+      // (step 3 only takes 'pending'); flag it for a human. Best-effort.
+      if (pendingOnboarding && pendingOnboarding.status === "failed"
+        && pendingOnboarding.failure_reason === "charge_refunded" && transaction.id) {
+        try {
+          await markOnboardingChargeAfterRefund(pendingOnboarding.order_id, transaction.id);
+        } catch {
+          console.error(`[OPENPAY-WEBHOOK] Could not flag charge after refund: order_id=${pendingOnboarding.order_id}`);
         }
       }
     }
@@ -659,24 +682,32 @@ const handleWebhook = asyncHandler(async (req, res) => {
         try {
           const provisionResult = await provisionBusinessFromOnboarding(pendingOnboarding.order_id);
           // linked (repair of an existing business) never sends the welcome email again.
-          // Reactivation keeps today's behavior (see F9: reactivation email + welcome).
-          if (provisionResult && !provisionResult.alreadyProvisioned && !provisionResult.linked) {
+          // Reactivation: the customer already got the reactivation email from provisioning;
+          // only the internal "Nueva compra" notice is sent (replaces F9's extra welcome).
+          if (provisionResult?.reactivated) {
+            console.info(
+              `[OPENPAY-WEBHOOK] Business reactivated for order_id=${pendingOnboarding.order_id}`
+            );
+            await sendAdminPurchaseNotification(pendingOnboarding.email, {
+              email: pendingOnboarding.email,
+              planName: pendingOnboarding.plan_name,
+              amount: pendingOnboarding.amount
+            });
+          } else if (provisionResult?.created) {
             console.info(
               `[OPENPAY-WEBHOOK] Business provisioned for order_id=${pendingOnboarding.order_id}`
             );
             // notifyN8nWelcomeEmail kept for reference — replaced by direct sendWelcomeEmail
-            try {
-              await sendWelcomeEmail(pendingOnboarding.email, {
-                ownerName: pendingOnboarding.owner_name,
-                businessName: pendingOnboarding.business_name,
-                email: pendingOnboarding.email,
-                planName: pendingOnboarding.plan_name,
-                amount: pendingOnboarding.amount
-              });
-            } catch (emailError) {
-              console.error(
-                "[OPENPAY-WEBHOOK] Welcome email failed:", emailError.message
-              );
+            const welcomeSent = await sendWelcomeEmail(pendingOnboarding.email, {
+              ownerName: pendingOnboarding.owner_name,
+              businessName: pendingOnboarding.business_name,
+              email: pendingOnboarding.email,
+              planName: pendingOnboarding.plan_name,
+              amount: pendingOnboarding.amount
+            }).catch(() => false);
+            if (welcomeSent !== true) {
+              console.error(`[OPENPAY-WEBHOOK] Welcome email failed for order_id=${pendingOnboarding.order_id}`);
+              await recordWelcomeEmailFailure(provisionResult.business?.id, pendingOnboarding.order_id, "webhook");
             }
           }
         } catch (provisionError) {
