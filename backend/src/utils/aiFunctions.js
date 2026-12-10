@@ -506,7 +506,7 @@ async function executeTool(toolName, args, businessId, userId = null, actor = nu
   } catch (err) {
     // Error real con contexto en el log; al modelo solo le llega el mensaje genérico.
     console.error(
-      `[AI Tool] ${toolName} failed: business_id=${businessId} user_id=${userId ?? "-"} args=${JSON.stringify(args ?? {})} code=${err?.code ?? "-"} message=${err?.message}`,
+      `[AI Tool] ${toolName} failed: business_id=${businessId} user_id=${userId ?? "-"} arg_keys=${Object.keys(args ?? {}).join(",")} code=${err?.code ?? "-"} message=${err?.message}`,
       err?.stack || ""
     );
     return { error: "No se pudo obtener la información." };

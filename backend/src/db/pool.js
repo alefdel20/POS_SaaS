@@ -120,7 +120,8 @@ function logQuery(source, sql, values) {
 
   if (debugSql) {
     console.log(`[SQL:${source}] ${sql}`);
-    console.log(`[SQL:${source}:params] ${JSON.stringify(values)}`);
+    // Count only: values can hold password hashes and personal data.
+    console.log(`[SQL:${source}:params] count=${Array.isArray(values) ? values.length : 0}`);
   }
 
   if (shouldWarnMissingBusinessId(sql)) {

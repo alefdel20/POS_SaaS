@@ -3,7 +3,7 @@ const pool = require("../db/pool");
 async function markTutorialSeen(req, res, next) {
   try {
     const userId = req.user.id;
-    console.log("[TUTORIAL] userId from req.user:", req.user);
+    console.log(`[TUTORIAL] user_id=${userId}`);
     const result = await pool.query(
       "UPDATE users SET tutorial_seen = TRUE, updated_at = NOW() WHERE id = $1",
       [userId]

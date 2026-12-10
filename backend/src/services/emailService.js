@@ -27,7 +27,7 @@ function getFrontendUrl() { return process.env.FRONTEND_URL || "http://localhost
 // ---------------------------------------------------------------------------
 
 async function sendWelcomeEmail(to, data = {}) {
-  console.log(`[EMAIL] Attempting to send to: ${to}`);
+  console.log("[EMAIL] Attempting to send");
   const { businessName = "", ownerName = "", email = "", planName = "", amount = "" } = data;
   const EMAIL_FROM = getEmailFrom();
   const loginUrl = `${getFrontendUrl()}/login`;
@@ -109,7 +109,7 @@ async function sendWelcomeEmail(to, data = {}) {
       html,
       text
     });
-    console.info(`[EMAIL] Welcome email sent to ${to} for business "${businessName}"`);
+    console.info(`[EMAIL] Welcome email sent for business "${businessName}"`);
   } catch (error) {
     console.error("[EMAIL] Error sending welcome email:", error.message);
   }
@@ -131,7 +131,7 @@ async function sendWelcomeEmail(to, data = {}) {
         `Fecha: ${fecha}`
       ].join("\n")
     });
-    console.info(`[EMAIL] Admin purchase notification sent for ${to}`);
+    console.info("[EMAIL] Admin purchase notification sent");
   } catch (error) {
     console.error(`[EMAIL] Failed to send admin purchase notification:`, error.message);
   }
@@ -228,9 +228,9 @@ async function sendTrialWelcomeEmail(to, data = {}) {
       html,
       text
     });
-    console.info(`[EMAIL] Trial welcome email sent to ${to} for business "${businessName}"`);
+    console.info(`[EMAIL] Trial welcome email sent for business "${businessName}"`);
   } catch (error) {
-    console.error(`[EMAIL] Failed to send trial welcome email to ${to}:`, error.message);
+    console.error("[EMAIL] Failed to send trial welcome email:", error.message);
   }
 }
 
@@ -308,9 +308,9 @@ async function sendPaymentFailedEmail(to, data = {}) {
       html,
       text
     });
-    console.info(`[EMAIL] Payment failed email sent to ${to}`);
+    console.info("[EMAIL] Payment failed email sent");
   } catch (error) {
-    console.error(`[EMAIL] Failed to send payment failed email to ${to}:`, error.message);
+    console.error("[EMAIL] Failed to send payment failed email:", error.message);
   }
 }
 
@@ -387,9 +387,9 @@ async function sendPaymentConfirmationEmail(to, data = {}) {
       html,
       text
     });
-    console.info(`[EMAIL] Payment confirmation sent to ${to}`);
+    console.info("[EMAIL] Payment confirmation sent");
   } catch (error) {
-    console.error("[EMAIL] Error sending payment confirmation:", error);
+    console.error("[EMAIL] Error sending payment confirmation:", error?.message);
   }
 }
 
@@ -512,9 +512,9 @@ async function sendPasswordResetEmail(to, resetLink, userName = "") {
       html,
       text
     });
-    console.info(`[EMAIL] Password reset email sent to ${to}`);
+    console.info("[EMAIL] Password reset email sent");
   } catch (error) {
-    console.error(`[EMAIL] Failed to send password reset email to ${to}:`, error.message);
+    console.error("[EMAIL] Failed to send password reset email:", error.message);
   }
 }
 
@@ -598,9 +598,9 @@ async function sendCancellationEmail(to, data = {}) {
       html,
       text
     });
-    console.info(`[EMAIL] Cancellation email sent to ${to}`);
+    console.info("[EMAIL] Cancellation email sent");
   } catch (error) {
-    console.error(`[EMAIL] Failed to send cancellation email to ${to}:`, error.message);
+    console.error("[EMAIL] Failed to send cancellation email:", error.message);
   }
 }
 
@@ -685,9 +685,9 @@ async function sendReactivationEmail(to, data = {}) {
       html,
       text
     });
-    console.info(`[EMAIL] Reactivation email sent to ${to}`);
+    console.info("[EMAIL] Reactivation email sent");
   } catch (error) {
-    console.error(`[EMAIL] Failed to send reactivation email to ${to}:`, error.message);
+    console.error("[EMAIL] Failed to send reactivation email:", error.message);
   }
 }
 

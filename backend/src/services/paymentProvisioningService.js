@@ -177,7 +177,7 @@ async function createPendingOnboarding(payload) {
     ]
   );
 
-  console.info(`[PROVISIONING] Pending onboarding created: order_id=${order_id}, email=${email}`);
+  console.info(`[PROVISIONING] Pending onboarding created: order_id=${order_id}`);
   return rows[0];
 }
 
@@ -194,11 +194,18 @@ async function createPendingOnboarding(payload) {
 //   5. business_subscriptions row (via initializeBusinessSubscriptionForNewBusiness)
 //   6. audit log entry
 //   7. pending_onboarding marked 'provisioned'
-// The welcome email is sent by the caller (webhook).
+// The welcome email is sent by the caller, only when the result has created: true.
+//
+// options.allowFailed (internal retry only): a 'failed' row is set back to
+// 'pending' under the row lock and provisioned again; the retry endpoint counts
+// the attempt itself. Without it (webhook) a 'failed' row is rejected as before.
+// Result flags: created (a NEW business), linked (repair: an existing business
+// with this Openpay customer was linked), reactivated, alreadyProvisioned.
 // ---------------------------------------------------------------------------
 
-async function provisionBusinessFromOnboarding(orderId) {
+async function provisionBusinessFromOnboarding(orderId, { allowFailed = false } = {}) {
   const row = await getPendingOnboarding(orderId);
+  const failStatuses = allowFailed ? ["pending", "failed"] : ["pending"];
 
   if (!row) {
     // No pending onboarding for this order — may be a recurring subscription renewal
@@ -211,17 +218,33 @@ async function provisionBusinessFromOnboarding(orderId) {
     console.info(`[PROVISIONING] order_id=${orderId} already provisioned, skipping`);
     return {
       alreadyProvisioned: true,
+      created: false,
       provisioned_business_id: row.provisioned_business_id,
       provisioned_user_id: row.provisioned_user_id
     };
   }
 
-  // A failed onboarding must not be auto-retried — requires manual review
-  if (row.status === "failed") {
+  // A failed onboarding is only re-provisioned through the internal retry (allowFailed)
+  if (row.status === "failed" && !allowFailed) {
     throw new ApiError(
       409,
       `Onboarding for order_id=${orderId} is in failed state and cannot be re-provisioned automatically`
     );
+  }
+
+  // Webhook path: count the attempt in its own committed statement (no max gate:
+  // Openpay's own retries must never be blocked). Best-effort, never blocks provisioning.
+  if (!allowFailed) {
+    try {
+      await pool.query(
+        `UPDATE pending_onboardings
+         SET provision_attempts = provision_attempts + 1, last_attempt_at = NOW()
+         WHERE order_id = $1 AND status = 'pending'`,
+        [String(orderId)]
+      );
+    } catch {
+      console.error(`[PROVISIONING] Could not count attempt for order_id=${orderId}`);
+    }
   }
 
   const { business_name, owner_name, email, password_hash, pos_type, plan_name } = row;
@@ -233,7 +256,7 @@ async function provisionBusinessFromOnboarding(orderId) {
 
   if (!businessType || !resolvedPosType) {
     const reason = `Invalid pos_type "${pos_type}" — cannot resolve business classification`;
-    await _markFailed(orderId, reason);
+    await _markFailed(orderId, reason, failStatuses);
     throw new ApiError(400, reason);
   }
 
@@ -259,15 +282,54 @@ async function provisionBusinessFromOnboarding(orderId) {
       console.info(`[PROVISIONING] order_id=${orderId} already provisioned (after lock), skipping`);
       return {
         alreadyProvisioned: true,
+        created: false,
         provisioned_business_id: locked.provisioned_business_id,
         provisioned_user_id: locked.provisioned_user_id
       };
     }
-    if (!locked || locked.status !== "pending") {
+    if (locked?.status === "failed" && allowFailed) {
+      // Retry: back to 'pending' inside this transaction (a ROLLBACK restores 'failed').
+      await client.query(
+        `UPDATE pending_onboardings
+         SET status = 'pending', failure_reason = NULL, updated_at = NOW()
+         WHERE order_id = $1`,
+        [String(orderId)]
+      );
+    } else if (!locked || locked.status !== "pending") {
       throw new ApiError(
         409,
         `Onboarding for order_id=${orderId} is in ${locked?.status || "missing"} state and cannot be re-provisioned automatically`
       );
+    }
+
+    // Repair: a business already linked to this Openpay customer (e.g. created
+    // before the 'provisioned' mark lived inside the transaction) is linked, never
+    // duplicated. No seed, no welcome email.
+    if (row.openpay_customer_id) {
+      const { rows: linkedRows } = await client.query(
+        `SELECT bs.business_id,
+                (SELECT u.id FROM users u
+                 WHERE u.business_id = bs.business_id AND u.role = 'admin'
+                 ORDER BY u.id LIMIT 1) AS user_id
+         FROM business_subscriptions bs
+         WHERE bs.openpay_customer_id = $1
+         ORDER BY bs.business_id
+         LIMIT 1`,
+        [String(row.openpay_customer_id)]
+      );
+      const linked = linkedRows[0];
+      if (linked) {
+        await markProvisioned(client, orderId, Number(linked.business_id), linked.user_id === null ? null : Number(linked.user_id));
+        await client.query("COMMIT");
+        console.info(`[PROVISIONING] order_id=${orderId} linked to existing business_id=${linked.business_id}`);
+        return {
+          linked: true,
+          created: false,
+          alreadyProvisioned: false,
+          business: { id: Number(linked.business_id) },
+          user: { id: linked.user_id === null ? null : Number(linked.user_id) }
+        };
+      }
     }
 
     // If the email already exists in a cancelled or trial-expired business, reactivate it instead of creating a new one
@@ -312,7 +374,7 @@ async function provisionBusinessFromOnboarding(orderId) {
       await client.query("COMMIT");
 
       console.info(
-        `[PROVISIONING] Reactivated cancelled business_id=${cancelledUser.business_id} for email=${email}, order_id=${orderId}`
+        `[PROVISIONING] Reactivated cancelled business_id=${cancelledUser.business_id}, order_id=${orderId}`
       );
 
       sendReactivationEmail(String(email).trim().toLowerCase(), {
@@ -325,6 +387,7 @@ async function provisionBusinessFromOnboarding(orderId) {
         business: { id: cancelledUser.business_id },
         user: { id: cancelledUser.user_id },
         reactivated: true,
+        created: false,
         alreadyProvisioned: false
       };
     }
@@ -461,17 +524,18 @@ async function provisionBusinessFromOnboarding(orderId) {
       `business_id=${business.id}, user_id=${user.id}`
     );
 
-    return { business, user };
+    return { business, user, created: true, alreadyProvisioned: false };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});
     console.error(`[PROVISIONING] Error provisioning order_id=${orderId}:`, error.message);
-    // Marcar onboarding como failed para que el polling lo detecte (nunca pisa 'provisioned')
+    // Marcar onboarding como failed para que el polling lo detecte (nunca pisa 'provisioned').
+    // Retry mode also matches 'failed': the ROLLBACK restored it, and the new reason must replace the old one.
     try {
       await pool.query(
         `UPDATE pending_onboardings
          SET status = 'failed', failure_reason = $2, updated_at = NOW()
-         WHERE order_id = $1 AND status = 'pending'`,
-        [orderId, String(error?.message || "Unknown error").slice(0, 500)]
+         WHERE order_id = $1 AND status = ANY($3::text[])`,
+        [orderId, String(error?.message || "Unknown error").slice(0, 500), failStatuses]
       );
     } catch (updateErr) {
       console.error('[PROVISIONING] Could not mark onboarding as failed:', updateErr.message);
@@ -534,12 +598,12 @@ async function getPendingOnboarding(orderId) {
 // Internal: write failure status without sending email (used inside transactions)
 // ---------------------------------------------------------------------------
 
-async function _markFailed(orderId, reason) {
+async function _markFailed(orderId, reason, statuses = ["pending"]) {
   await pool.query(
     `UPDATE pending_onboardings
      SET status = 'failed', failure_reason = $1, updated_at = NOW()
-     WHERE order_id = $2 AND status = 'pending'`,
-    [String(reason || "Unknown error").slice(0, 500), String(orderId)]
+     WHERE order_id = $2 AND status = ANY($3::text[])`,
+    [String(reason || "Unknown error").slice(0, 500), String(orderId), statuses]
   ).catch((dbError) => {
     console.error(`[PROVISIONING] Failed to write failure status for order_id=${orderId}:`, dbError.message);
   });

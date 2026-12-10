@@ -7,9 +7,10 @@ const ApiError = require("../utils/ApiError");
 // Configuration
 // ---------------------------------------------------------------------------
 
+// Logged once when the module loads, not on every Openpay call.
+console.info(`[OPENPAY-ENV] sandbox=${process.env.OPENPAY_SANDBOX === "true"} merchant_id_set=${Boolean(process.env.OPENPAY_MERCHANT_ID)}`);
+
 function getBaseUrl() {
-  console.log("[OPENPAY-ENV] OPENPAY_SANDBOX:", process.env.OPENPAY_SANDBOX);
-  console.log("[OPENPAY-ENV] OPENPAY_MERCHANT_ID:", process.env.OPENPAY_MERCHANT_ID);
   const isSandbox = process.env.OPENPAY_SANDBOX === "true";
   const merchantId = process.env.OPENPAY_MERCHANT_ID || "";
   const host = isSandbox
@@ -91,16 +92,10 @@ async function createCustomer(businessId, name, email) {
     return rows[0].openpay_customer_id;
   }
 
-  // DEBUG TEMP — remove after diagnosis
-  const _debugUrl = getBaseUrl();
-  const _debugAuth = getAuthHeader();
-  const _debugBody = { name: String(name || "").trim(), email: String(email || "").trim(), requires_account: false };
-  console.log("[OPENPAY-DEBUG] createCustomer POST /customers");
-  console.log("[OPENPAY-DEBUG] URL:", _debugUrl + "/customers");
-  console.log("[OPENPAY-DEBUG] Auth (first 20 chars):", _debugAuth.slice(0, 20));
-  console.log("[OPENPAY-DEBUG] Body:", JSON.stringify(_debugBody));
+  const customerBody = { name: String(name || "").trim(), email: String(email || "").trim(), requires_account: false };
+  console.info("[OPENPAY] createCustomer POST /customers");
 
-  const result = await openpayRequest("POST", "/customers", _debugBody);
+  const result = await openpayRequest("POST", "/customers", customerBody);
 
   await pool.query(
     `UPDATE business_subscriptions
@@ -201,6 +196,31 @@ async function fetchChargeForVerification(chargeId, customerId) {
   }
 }
 
+// Openpay keeps a refunded charge as status "completed": the refund only shows in
+// refunds[] (and in a single "refund" object with the same data). Completed refunds
+// are summed once per id; the "refund" object is used only when refunds[] is missing.
+// An entry without status is counted (fail safe: a refund must never provision).
+function summarizeRefunds(charge) {
+  const list = Array.isArray(charge?.refunds) && charge.refunds.length
+    ? charge.refunds
+    : (charge?.refund && typeof charge.refund === "object" ? [charge.refund] : []);
+  const seen = new Set();
+  let refundedAmount = 0;
+  for (const refund of list) {
+    if (!refund || (refund.status && refund.status !== "completed")) continue;
+    if (refund.id) {
+      if (seen.has(refund.id)) continue;
+      seen.add(refund.id);
+    }
+    const amount = Number(refund.amount);
+    if (Number.isFinite(amount) && amount > 0) refundedAmount += amount;
+  }
+  refundedAmount = Math.round(refundedAmount * 100) / 100;
+  const chargeAmount = Number(charge?.amount);
+  const refunded = refundedAmount > 0 && Number.isFinite(chargeAmount) && refundedAmount >= chargeAmount - 0.01;
+  return { refunded_amount: refundedAmount, refunded };
+}
+
 async function verifyCharge(chargeId, { customerId = null } = {}) {
   let timer;
   try {
@@ -216,7 +236,8 @@ async function verifyCharge(chargeId, { customerId = null } = {}) {
       amount: charge?.amount === undefined || charge?.amount === null ? null : Number(charge.amount),
       currency: charge?.currency ? String(charge.currency) : null,
       // Found under /customers/{customerId}: it belongs to that customer even if the body omits customer_id.
-      customerId: charge?.customer_id ? String(charge.customer_id) : (viaCustomer && charge?.id ? String(customerId) : null)
+      customerId: charge?.customer_id ? String(charge.customer_id) : (viaCustomer && charge?.id ? String(customerId) : null),
+      ...summarizeRefunds(charge)
     };
   } catch (error) {
     const status = Number(error?.statusCode || 0);
@@ -236,6 +257,8 @@ async function verifyCharge(chargeId, { customerId = null } = {}) {
 function evaluateChargeVerification(charge, { expectedCustomerId, expectedAmount } = {}) {
   if (!charge || !charge.id) return { ok: false, reason: "charge_not_found" };
   if (charge.status !== "completed") return { ok: false, reason: "status_not_completed" };
+  // Fully refunded: never provisions a business nor extends a subscription.
+  if (charge.refunded === true) return { ok: false, reason: "charge_refunded" };
   if (!expectedCustomerId) return { ok: false, reason: "missing_expected_customer" };
   if (charge.customerId !== String(expectedCustomerId)) return { ok: false, reason: "customer_mismatch" };
   if (expectedAmount !== undefined && expectedAmount !== null) {
@@ -248,7 +271,7 @@ function evaluateChargeVerification(charge, { expectedCustomerId, expectedAmount
 }
 
 async function createSpeiCharge({ amount, email, name, planName }) {
-  console.log('[SPEI-CHARGE-PAYLOAD]', JSON.stringify({ method: 'bank_account', amount, currency: 'MXN', description: planName, customer: { name: name || email, email } }));
+  console.info("[OPENPAY] createSpeiCharge POST /charges");
   return openpayRequest("POST", "/charges", {
     method: "bank_account",
     amount,
@@ -316,6 +339,7 @@ module.exports = {
   getCharge,
   verifyCharge,
   evaluateChargeVerification,
+  summarizeRefunds,
   createSpeiCharge,
   cancelSubscription,
   getSubscription,

@@ -6,7 +6,7 @@ const SEED_BUSINESS = { name: "Negocio Semilla", slug: "default" };
 // IMPORTANTE: incrementar este marcador cada vez que se edite el DDL de este archivo. Se guarda en
 // schema_meta al terminar la migracion; si coincide al arrancar, ensureDatabaseCompatibility() no
 // ejecuta DDL. Sin el incremento, los cambios nuevos de esquema NO se aplican en BDs ya migradas.
-const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-10-13 PURCHASE-TICKETS-2 ===";
+const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-09 PROVISIONING-RETRY-1 ===";
 // Clave fija (bigint, forma de un solo argumento) del advisory lock que serializa la migracion entre
 // instancias. Los demas advisory locks del backend usan la forma (int, int), que en Postgres es un
 // espacio de claves distinto, asi que no colisionan. No cambiar: todas las instancias deben usar la misma.
@@ -1075,6 +1075,13 @@ async function ensureSchema(client) {
     "CREATE INDEX IF NOT EXISTS idx_pending_onboardings_order_id ON pending_onboardings(order_id)",
     "CREATE INDEX IF NOT EXISTS idx_pending_onboardings_email ON pending_onboardings(email)",
     "CREATE INDEX IF NOT EXISTS idx_pending_onboardings_status ON pending_onboardings(status)",
+    // Migration 62 — provisioning retry groundwork: attempt counter and the
+    // verified Openpay charge id (tells "paid but not provisioned" apart from
+    // "never paid"). See infra/postgres/62-pending-onboardings-retry.sql.
+    "ALTER TABLE pending_onboardings ADD COLUMN IF NOT EXISTS provision_attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE pending_onboardings ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ",
+    "ALTER TABLE pending_onboardings ADD COLUMN IF NOT EXISTS openpay_charge_id VARCHAR(100)",
+    "CREATE INDEX IF NOT EXISTS idx_pending_onboardings_status_updated ON pending_onboardings(status, updated_at)",
 
     // === RESTAURANT MODULE ===
     `CREATE TABLE IF NOT EXISTS restaurant_zones (

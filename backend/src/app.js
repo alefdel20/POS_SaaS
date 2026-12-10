@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
+const { ipKeyGenerator } = require("express-rate-limit");
 const path = require("path");
 const { validateEnv } = require("./config/env");
 const { requireAuth } = require("./middleware/authMiddleware");
@@ -22,6 +23,7 @@ const dailyCutRoutes = require("./routes/dailyCutRoutes");
 const reminderRoutes = require("./routes/reminderRoutes");
 const automationRoutes = require("./routes/automationRoutes");
 const internalReminderRoutes = require("./routes/internalReminderRoutes");
+const internalProvisioningRoutes = require("./routes/internalProvisioningRoutes");
 const dashboardRoutes = require("./routes/dashboardRoutes");
 const creditCollectionRoutes = require("./routes/creditCollectionRoutes");
 const catalogClientRoutes = require("./routes/clientRoutes");
@@ -86,7 +88,8 @@ app.get(["/health", "/api/health"], (req, res) => {
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
-  keyGenerator: (req) => `${req.ip}-${req.body?.identifier || "unknown"}`,
+  // ipKeyGenerator groups an IPv6 client's /56 so rotating addresses cannot bypass the limit.
+  keyGenerator: (req) => `${ipKeyGenerator(req.ip)}-${req.body?.identifier || "unknown"}`,
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Demasiados intentos de inicio de sesión. Por favor intenta más tarde." }
@@ -97,6 +100,7 @@ const routes = [
   { path: "/menu", router: publicMenuRoutes, auth: false },
   { path: "/automation", router: automationRoutes, auth: false },
   { path: "/internal", router: internalReminderRoutes, auth: false },
+  { path: "/internal", router: internalProvisioningRoutes, auth: false },
   { path: "/openpay", router: openPayRoutes, auth: false },
   { path: "/web-services", router: webServicesRoutes, auth: false },
   { path: "/users", router: userRoutes, auth: true },

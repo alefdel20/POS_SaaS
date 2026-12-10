@@ -303,10 +303,6 @@ const handleWebhook = asyncHandler(async (req, res) => {
 
     // SPEI payment received — send confirmation email and return immediately
     if (eventType === "spei.received") {
-      console.log('[SPEI-WEBHOOK] transaction completa:', JSON.stringify(transaction));
-      console.log('[SPEI-WEBHOOK] customer:', JSON.stringify(transaction?.customer));
-      console.log('[SPEI-WEBHOOK] email encontrado:', transaction?.customer?.email);
-      console.log('[SPEI-WEBHOOK] intentando enviar correo:', !!(transaction?.customer?.email));
       const custEmail = (transaction.customer && transaction.customer.email) || null;
       const custName = (transaction.customer && transaction.customer.name) || custEmail || "";
       if (custEmail) {
@@ -317,7 +313,7 @@ const handleWebhook = asyncHandler(async (req, res) => {
           method: "SPEI"
         }).catch(() => {});
       }
-      console.info(`[OPENPAY-WEBHOOK] SPEI received, confirmation email queued for ${custEmail}`);
+      console.info(`[OPENPAY-WEBHOOK] SPEI received, txn=${transaction.id || "-"}, confirmation email queued=${Boolean(custEmail)}`);
       return res.status(200).json({ received: true });
     }
 
@@ -503,6 +499,29 @@ const handleWebhook = asyncHandler(async (req, res) => {
         );
         return res.status(200).json({ received: true, warning: "charge_not_verified" });
       }
+
+      // A partial refund does not block (the charge is still paid); only noted.
+      if (Number(verifiedCharge?.refunded_amount) > 0) {
+        console.warn(
+          `[OPENPAY-WEBHOOK] Partial refund on verified charge: order_id=${pendingOnboarding?.order_id || "-"}, business_id=${businessId || "-"}`
+        );
+      }
+
+      // Verified charge of a pending signup: remember which charge paid it, before
+      // provisioning, so a failed provisioning can be told apart from an unpaid one.
+      // Best-effort: a failure here never changes the webhook flow.
+      if (pendingOnboarding && pendingOnboarding.status === "pending" && transaction.id) {
+        try {
+          await pool.query(
+            `UPDATE pending_onboardings
+             SET openpay_charge_id = $1
+             WHERE order_id = $2 AND openpay_charge_id IS NULL`,
+            [String(transaction.id), pendingOnboarding.order_id]
+          );
+        } catch {
+          console.error(`[OPENPAY-WEBHOOK] Could not store charge id for order_id=${pendingOnboarding.order_id}`);
+        }
+      }
     }
 
     const transactionId = transaction.id || null;
@@ -639,7 +658,9 @@ const handleWebhook = asyncHandler(async (req, res) => {
       if (pendingOnboarding && pendingOnboarding.status === "pending") {
         try {
           const provisionResult = await provisionBusinessFromOnboarding(pendingOnboarding.order_id);
-          if (provisionResult && !provisionResult.alreadyProvisioned) {
+          // linked (repair of an existing business) never sends the welcome email again.
+          // Reactivation keeps today's behavior (see F9: reactivation email + welcome).
+          if (provisionResult && !provisionResult.alreadyProvisioned && !provisionResult.linked) {
             console.info(
               `[OPENPAY-WEBHOOK] Business provisioned for order_id=${pendingOnboarding.order_id}`
             );
@@ -743,9 +764,6 @@ const handleWebhook = asyncHandler(async (req, res) => {
 // ---------------------------------------------------------------------------
 const verifyWebhook = asyncHandler(async (req, res) => {
   console.log('[OPENPAY-VERIFY] method:', req.method);
-  console.log('[OPENPAY-VERIFY] headers:', req.headers);
-  console.log('[OPENPAY-VERIFY] query:', req.query);
-  console.log('[OPENPAY-VERIFY] body:', req.body);
 
   const verificationCode =
     req.query.verification_code ||
@@ -855,10 +873,8 @@ const createCheckoutSession = asyncHandler(async (req, res) => {
     paymentMethod,
     isNewSignup,
     businessId,
-    email,
-    passwordPresent: Boolean(password),
-    businessName,
-    ownerName,
+    plan: plan.key,
+    planType,
     posType
   });
 
