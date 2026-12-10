@@ -3,7 +3,7 @@ const ApiError = require("../utils/ApiError");
 const { saveAuditLog } = require("./auditLogService");
 const { isSuperUser, requireActorBusinessId } = require("../utils/tenant");
 const { normalizeRole } = require("../utils/roles");
-const { getMexicoCityDate } = require("../utils/timezone");
+const { getMexicoCityDate, getWallDate } = require("../utils/timezone");
 
 const DUE_SOON_DAYS = 7;
 const BLOCKED_BUSINESS_MESSAGE = "Tu cuenta está temporalmente bloqueada, contacta al proveedor o realiza el pago para reanudar tu servicio.";
@@ -104,12 +104,18 @@ function isConfigured(row) {
   return Boolean(row?.plan_type && (row?.next_payment_date || row?.billing_anchor_date));
 }
 
+// Product rule: a trial stays active through its whole last CDMX calendar day, so
+// the remaining count includes today. Same result whatever the Node process TZ is.
+// Unreadable values count as 0 (expired).
+function getTrialDaysRemaining(trialEndsAt, today = getMexicoCityDate()) {
+  const todayDate = today instanceof Date ? getMexicoCityDate(today) : today;
+  const daysLeft = toDayDiff(todayDate, getWallDate(trialEndsAt));
+  return daysLeft === null ? 0 : daysLeft + 1;
+}
+
 function deriveSubscriptionState(row, today = getMexicoCityDate()) {
   if (row?.trial_ends_at != null) {
-    const trialEnd = new Date(row.trial_ends_at);
-    const todayDate = today instanceof Date ? today : new Date(today);
-    const diffMs = trialEnd - todayDate;
-    const trialDaysRemaining = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+    const trialDaysRemaining = getTrialDaysRemaining(row.trial_ends_at, today);
 
     if (trialDaysRemaining > 0) {
       return {
@@ -922,6 +928,7 @@ module.exports = {
   BLOCKED_BUSINESS_MESSAGE,
   CANCELLED_SUBSCRIPTION_MESSAGE,
   mapBusinessSubscription,
+  getTrialDaysRemaining,
   calculateNextPaymentDate,
   ensureBusinessSubscriptionRow,
   initializeBusinessSubscriptionForNewBusiness,

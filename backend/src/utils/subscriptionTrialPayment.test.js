@@ -31,7 +31,20 @@ function daysFromNow(days) {
   return new Date(Date.now() + days * DAY_MS);
 }
 
-function trialRow({ trialEndsInDays, enforcement = false } = {}) {
+// trial_ends_at as node-pg delivers a TIMESTAMP (no zone) holding CDMX wall time:
+// a Date built from local components, "<CDMX date ± N> 12:00:00". Independent of
+// the time of day the suite runs (only a run crossing CDMX midnight could shift it).
+function wallTimestamp(dateText, hour = 12, minute = 0) {
+  const [year, month, day] = dateText.split("-").map(Number);
+  return new Date(year, month - 1, day, hour, minute, 0);
+}
+
+function shiftDate(dateText, days) {
+  const [year, month, day] = dateText.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, day + days, 12)).toISOString().slice(0, 10);
+}
+
+function trialRow({ trialEndsInDays, enforcement = false, today = getMexicoCityDate() } = {}) {
   const startedAt = daysFromNow(trialEndsInDays - 7);
   const anchor = getMexicoCityDate(startedAt);
   return {
@@ -46,7 +59,7 @@ function trialRow({ trialEndsInDays, enforcement = false } = {}) {
     last_payment_date: null,
     last_payment_note: "",
     trial_started_at: startedAt,
-    trial_ends_at: trialEndsInDays === null ? null : daysFromNow(trialEndsInDays),
+    trial_ends_at: trialEndsInDays === null ? null : wallTimestamp(shiftDate(today, trialEndsInDays)),
     subscription_status: "active",
     openpay_customer_id: "cus_test",
     openpay_subscription_id: null,
@@ -173,10 +186,11 @@ test("cobro sin trial: no toca enforcement_enabled", async () => {
 });
 
 test("trial vencido sin pago: sigue bloqueado y cuenta como Basico", async () => {
-  const row = trialRow({ trialEndsInDays: -1 });
+  const today = getMexicoCityDate();
+  const row = trialRow({ trialEndsInDays: -1, today });
   installFakeDb(row);
 
-  const summary = mapBusinessSubscription(row);
+  const summary = mapBusinessSubscription(row, today);
   assert.equal(summary.subscription_status, "trial_expired");
   assert.equal(summary.should_block, true);
   assert.notEqual(row.trial_ends_at, null);

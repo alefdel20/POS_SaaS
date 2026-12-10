@@ -66,6 +66,18 @@ function getMonthRange(month) {
   };
 }
 
+// Calendar date (YYYY-MM-DD) of a TIMESTAMP-without-time-zone value. node-pg builds
+// the Date from the stored CDMX wall clock in the process time zone, so the process
+// local getters give that wall date back whatever TZ the container runs in.
+function getWallDate(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") return /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null;
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
 function toSqlTimestampInTimeZone(column) {
   return `${column} AT TIME ZONE '${TIME_ZONE}'`;
 }
@@ -76,5 +88,6 @@ module.exports = {
   getMexicoCityTime,
   getMexicoCityDateTime,
   getMonthRange,
+  getWallDate,
   toSqlTimestampInTimeZone,
 };

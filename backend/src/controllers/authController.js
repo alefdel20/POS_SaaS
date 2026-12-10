@@ -11,6 +11,7 @@ const ApiError = require("../utils/ApiError");
 const { sendPasswordResetEmail } = require("../services/emailService");
 const { frontendUrl } = require("../config/env");
 const { resolvePlanKey, getPlanFeatures } = require("../config/planFeatures");
+const { getTrialDaysRemaining } = require("../services/businessSubscriptionService");
 
 const loginValidation = [
   body("identifier").trim().notEmpty(),
@@ -62,8 +63,8 @@ const me = asyncHandler(async (req, res) => {
   if (req.user?.business_id && !["superusuario", "soporte"].includes(req.user.role)) {
     const trialEndsAt = rows[0]?.trial_ends_at ?? null;
     if (trialEndsAt) {
-      const diffMs = new Date(trialEndsAt) - new Date();
-      trialDaysRemaining = Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+      // Same rule as the blocking state (deriveSubscriptionState).
+      trialDaysRemaining = Math.max(0, getTrialDaysRemaining(trialEndsAt));
       isTrial = trialDaysRemaining > 0;
     }
   }
