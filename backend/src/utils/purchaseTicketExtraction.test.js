@@ -241,6 +241,34 @@ test("esquema invalido: cada violacion lanza TICKET_SCHEMA_INVALID", () => {
   }
 });
 
+test("subtotal y tax_total: en el esquema como requeridos nullable; validan numero o null y son opcionales al validar", () => {
+  for (const key of ["subtotal", "tax_total"]) {
+    assert.ok(TICKET_JSON_SCHEMA.required.includes(key));
+    assert.ok(TICKET_MULTI_JSON_SCHEMA.required.includes(key));
+    assert.deepEqual(TICKET_JSON_SCHEMA.properties[key], { anyOf: [{ type: "number" }, { type: "null" }] });
+  }
+  const base = { supplier_name: null, date: null, total: 116, folio: null, lines: [] };
+  // Sin los campos: mismo resultado que antes, sin llaves nuevas.
+  assert.deepEqual(Object.keys(validateTicketExtraction(base)), ["supplier_name", "date", "total", "folio", "lines"]);
+  const withTax = validateTicketExtraction({ ...base, subtotal: 100, tax_total: 16 });
+  assert.equal(withTax.subtotal, 100);
+  assert.equal(withTax.tax_total, 16);
+  const nulls = validateTicketExtraction({ ...base, subtotal: null, tax_total: null });
+  assert.equal(nulls.subtotal, null);
+  assert.equal(nulls.tax_total, null);
+  for (const bad of [{ subtotal: "100" }, { subtotal: -1 }, { tax_total: 10000001 }, { tax_total: Number.NaN }]) {
+    assert.throws(() => validateTicketExtraction({ ...base, ...bad }), (err) => err.code === "TICKET_SCHEMA_INVALID", JSON.stringify(bad));
+  }
+});
+
+test("prompt: precio unitario tal como esta impreso, desglose solo si aparece, sin calcular impuestos", () => {
+  assert.doesNotMatch(TICKET_SYSTEM_PROMPT, /con IVA incluido/);
+  assert.match(TICKET_SYSTEM_PROMPT, /unit_cost es el precio unitario tal como aparece impreso/);
+  assert.match(TICKET_SYSTEM_PROMPT, /subtotal y tax_total: solo si el ticket los muestra desglosados/);
+  assert.match(TICKET_SYSTEM_PROMPT, /No sumes, quites ni calcules impuestos/);
+  assert.ok(TICKET_MULTI_SYSTEM_PROMPT.startsWith(TICKET_SYSTEM_PROMPT));
+});
+
 // ─── Magic bytes ──────────────────────────────────────────────────────────────
 
 test("magic bytes: detecta jpeg, png y webp por contenido", () => {

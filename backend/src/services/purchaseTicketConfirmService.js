@@ -105,7 +105,15 @@ function parseConfirmBody(body) {
 
     const qty = boundedNumber(line.qty, `${label}: qty`, { min: 0, max: MAX_QTY, exclusiveMin: true });
     const unitCost = boundedNumber(line.unit_cost, `${label}: unit_cost`, { min: 0, max: MAX_UNIT_COST });
-    if (hasProduct) return { productId: positiveId(line.product_id, `${label}: product_id`), qty, unitCost, newProduct: null };
+    // Index of the extracted line it came from; only feeds purchase_ticket_extractions.
+    let sourceIndex = null;
+    if (line.source_index !== null && line.source_index !== undefined) {
+      if (!Number.isInteger(line.source_index) || line.source_index < 0 || line.source_index >= MAX_LINES) {
+        throw new ApiError(400, `${label}: source_index debe ser un entero entre 0 y ${MAX_LINES - 1}`);
+      }
+      sourceIndex = line.source_index;
+    }
+    if (hasProduct) return { productId: positiveId(line.product_id, `${label}: product_id`), qty, unitCost, newProduct: null, sourceIndex };
 
     const raw = line.new_product;
     if (typeof raw !== "object" || Array.isArray(raw)) throw new ApiError(400, `${label}: new_product invalido`);
@@ -116,6 +124,7 @@ function parseConfirmBody(body) {
       productId: null,
       qty,
       unitCost,
+      sourceIndex,
       newProduct: {
         name: requiredText(raw.name, `${label}: new_product.name`, 200),
         category: requiredText(raw.category, `${label}: new_product.category`, 120),
@@ -153,11 +162,78 @@ async function linkProductSupplier(client, productId, supplierId, businessId, un
   };
 }
 
+// Tolerances for "edited": qty NUMERIC(14,3), so half a thousandth. unit_cost:
+// one cent, or 1e-5 of the cost when larger, because tax_factor is stored
+// NUMERIC(8,5) and extracted x factor can drift that much from the 5-decimal
+// cost the preview showed. A change under a cent is not an edit.
+const EDIT_QTY_TOLERANCE = 0.0005;
+const EDIT_COST_TOLERANCE = 0.01;
+const EDIT_COST_RELATIVE_TOLERANCE = 1e-5;
+
+function differs(confirmed, extracted, tolerance) {
+  return extracted === null || extracted === undefined || !Number.isFinite(Number(extracted))
+    || Math.abs(confirmed - Number(extracted)) > tolerance;
+}
+
+// Metrics of a confirmed ticket against its extraction. null metrics when no
+// line carries source_index (client older than the field). A source_index with
+// no extracted line counts like a line added by hand. An extracted qty or cost
+// the model could not read (null) counts as edited: the user had to type it.
+function measureEdits(lines, extraction) {
+  const sourced = lines.filter((line) => line.sourceIndex !== null);
+  if (!sourced.length) return { edited: null, removed: null, overridden: null };
+  const extracted = Array.isArray(extraction.extracted_lines) ? extraction.extracted_lines : [];
+  const factor = extraction.tax_adjusted === true && extraction.tax_factor !== null ? Number(extraction.tax_factor) : 1;
+  let edited = 0;
+  let overridden = 0;
+  const used = new Set();
+  for (const line of sourced) {
+    const source = extracted[line.sourceIndex];
+    if (!source) continue;
+    used.add(line.sourceIndex);
+    const expectedCost = source.unit_cost === null || source.unit_cost === undefined ? null : Number(source.unit_cost) * factor;
+    const costTolerance = Math.max(EDIT_COST_TOLERANCE, Math.abs(expectedCost || 0) * EDIT_COST_RELATIVE_TOLERANCE);
+    if (differs(line.qty, source.qty, EDIT_QTY_TOLERANCE) || differs(line.unitCost, expectedCost, costTolerance)) edited += 1;
+    // New product (productId null) against no match is not an override.
+    if ((line.productId ?? null) !== (source.match_product_id ?? null)) overridden += 1;
+  }
+  return { edited, removed: extracted.filter((_, index) => !used.has(index)).length, overridden };
+}
+
+// After COMMIT, never inside the transaction: links the extraction log
+// (same business_id + image_sha256 the extract endpoint stored, one photo or
+// the combined hash of several) to the ticket. Never throws: the purchase is
+// already committed and its response must not change.
+async function recordTicketConfirmation(businessId, ticketId, input) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, extracted_lines, tax_adjusted, tax_factor
+       FROM purchase_ticket_extractions
+       WHERE business_id = $1 AND image_sha256 = $2 AND purchase_ticket_id IS NULL
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [businessId, input.imageSha256]
+    );
+    if (!rows[0]) return;
+    const metrics = measureEdits(input.lines, rows[0]);
+    await pool.query(
+      `UPDATE purchase_ticket_extractions
+       SET purchase_ticket_id = $1, lines_confirmed = $2, lines_edited = $3, lines_removed = $4,
+           products_overridden = $5, confirmed_at = NOW()
+       WHERE business_id = $6 AND id = $7 AND purchase_ticket_id IS NULL`,
+      [ticketId, input.lines.length, metrics.edited, metrics.removed, metrics.overridden, businessId, rows[0].id]
+    );
+  } catch (error) {
+    console.error(`[AI] ticket confirmation not linked to its extraction: ${error.message}`);
+  }
+}
+
 async function confirmPurchaseTicket(actor, body) {
   const input = parseConfirmBody(body);
   const businessId = requireActorBusinessId(actor);
   const actorRole = normalizeRole(actor?.role);
   const client = await pool.connect();
+  let response;
 
   try {
     await client.query("BEGIN");
@@ -398,7 +474,7 @@ async function confirmPurchaseTicket(actor, body) {
     }, { client });
 
     await client.query("COMMIT");
-    return { ticket_id: ticketId, status: "confirmed", summary };
+    response = { ticket_id: ticketId, status: "confirmed", summary };
   } catch (error) {
     await client.query("ROLLBACK");
     // Two confirmations of the same image racing: the partial unique index decides.
@@ -409,6 +485,8 @@ async function confirmPurchaseTicket(actor, body) {
   } finally {
     client.release();
   }
+  await recordTicketConfirmation(businessId, response.ticket_id, input);
+  return response;
 }
 
 async function voidPurchaseTicket(actor, ticketIdParam, body) {
@@ -673,4 +751,4 @@ async function listRecentPurchaseTickets(actor) {
   });
 }
 
-module.exports = { parseConfirmBody, confirmPurchaseTicket, voidPurchaseTicket, listRecentPurchaseTickets, MAX_LINES, RECENT_TICKETS_LIMIT };
+module.exports = { parseConfirmBody, measureEdits, confirmPurchaseTicket, voidPurchaseTicket, listRecentPurchaseTickets, MAX_LINES, RECENT_TICKETS_LIMIT };

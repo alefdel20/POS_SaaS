@@ -42,6 +42,8 @@ export interface TicketPreviewResponse {
     // Una foto: su sha256. Varias: sha256 de los hashes ordenados (mismo juego, mismo valor).
     image_sha256: string;
     image_count?: number;
+    // true: costos de las líneas ajustados con el IVA desglosado (total / subtotal). Ausente en respuestas viejas.
+    tax_adjusted?: boolean;
   };
   supplier_candidates: TicketSupplierCandidate[];
   lines: TicketPreviewLine[];
@@ -54,6 +56,8 @@ export interface TicketConfirmLine {
   new_product: { name: string; sale_price: number; category: string } | null;
   qty: number;
   unit_cost: number;
+  // Índice del renglón extraído (preview lines[].index); ausente o null en renglones agregados a mano.
+  source_index?: number | null;
 }
 
 // Credito no: el backend responde 400 hasta que existan cuentas por pagar.
@@ -86,7 +90,7 @@ export interface TicketConfirmResponse {
     total: number;
     lines_total: number;
     totals_match: boolean;
-    expense: { id: number; amount: number; payment_method: "cash"; date: string };
+    expense: { id: number; amount: number; payment_method: TicketPaymentMethod; date: string };
   };
 }
 

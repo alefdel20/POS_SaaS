@@ -140,6 +140,20 @@ db.handlers.push(
   }]
 );
 
+// purchase_ticket_extractions (A2): written after COMMIT, so kept outside the
+// transactional fake state. Rows are pushed in creation order.
+let extractionLog = [];
+db.handlers.push(
+  [/^SELECT id, extracted_lines, tax_adjusted, tax_factor FROM purchase_ticket_extractions WHERE business_id = \$1 AND image_sha256 = \$2 AND purchase_ticket_id IS NULL ORDER BY created_at DESC, id DESC LIMIT 1$/, (p) => ({
+    rows: extractionLog.filter((r) => r.business_id === p[0] && r.image_sha256 === p[1] && r.purchase_ticket_id === null).slice(-1).map((r) => ({ ...r }))
+  })],
+  [/^UPDATE purchase_ticket_extractions SET purchase_ticket_id = \$1, lines_confirmed = \$2, lines_edited = \$3, lines_removed = \$4, products_overridden = \$5, confirmed_at = NOW\(\) WHERE business_id = \$6 AND id = \$7 AND purchase_ticket_id IS NULL$/, (p) => {
+    const row = extractionLog.find((r) => r.business_id === p[5] && r.id === p[6] && r.purchase_ticket_id === null);
+    if (row) Object.assign(row, { purchase_ticket_id: p[0], lines_confirmed: p[1], lines_edited: p[2], lines_removed: p[3], products_overridden: p[4], confirmed_at: "now" });
+    return { rows: [], rowCount: row ? 1 : 0 };
+  }]
+);
+
 // No model call may happen from these endpoints.
 let fetchCalls = 0;
 global.fetch = async () => {
@@ -583,6 +597,178 @@ test("confirmar no usa cuota IA: sin ai_token_usage ni llamadas externas", async
   await confirm(ADMIN, ticketBody());
   assert.equal(db.queries.filter((q) => /ai_token_usage/.test(q.sql)).length, 0);
   assert.equal(fetchCalls, 0);
+});
+
+// ─── Extraction log (A2) ─────────────────────────────────────────────────────
+
+// Matches ticketBody(): product 1, product 2 and a line the AI did not match.
+const EXTRACTED = [
+  { name: "COCA 600", qty: 24, unit_cost: 12.5, match_product_id: 1 },
+  { name: "ARROZ 1K", qty: 10, unit_cost: 22, match_product_id: 2 },
+  { name: "NATURALES 45G", qty: 6, unit_cost: 14, match_product_id: null }
+];
+
+function logExtraction(overrides = {}) {
+  const row = {
+    id: extractionLog.length + 1, business_id: 6, image_sha256: HASH_A, extracted_lines: EXTRACTED,
+    tax_adjusted: false, tax_factor: null, purchase_ticket_id: null, lines_confirmed: null,
+    lines_edited: null, lines_removed: null, products_overridden: null, confirmed_at: null, ...overrides
+  };
+  extractionLog.push(row);
+  return row;
+}
+
+function sourced(lines = ticketBody().lines) {
+  return lines.map((line, index) => ({ ...line, source_index: index }));
+}
+
+function startLogCase() {
+  startCase();
+  extractionLog = [];
+}
+
+const metricsOf = (row) => [row.lines_confirmed, row.lines_edited, row.lines_removed, row.products_overridden];
+
+test("log A2: sin ediciones enlaza la compra con 0/0/0", async () => {
+  startLogCase();
+  const row = logExtraction();
+  const { status, json } = await confirm(ADMIN, ticketBody({ lines: sourced() }));
+  assert.equal(status, 201);
+  assert.equal(row.purchase_ticket_id, json.ticket_id);
+  assert.equal(row.confirmed_at, "now");
+  assert.deepEqual(metricsOf(row), [3, 0, 0, 0]);
+  // Only after COMMIT, and every query on the log is scoped to the business.
+  const logQueries = db.queries.filter((q) => /purchase_ticket_extractions/.test(q.sql));
+  assert.equal(logQueries.length, 2);
+  const commitAt = db.queries.findIndex((q) => q.sql === "COMMIT");
+  for (const q of logQueries) {
+    assert.ok(db.queries.indexOf(q) > commitAt);
+    assert.match(q.sql, /business_id = \$/);
+  }
+  assert.equal(logQueries[0].params[0], 6);
+  assert.equal(logQueries[1].params[5], 6);
+});
+
+test("log A2: qty editada y costo editado cuentan como lineas editadas", async () => {
+  startLogCase();
+  const row = logExtraction();
+  const lines = sourced();
+  lines[0].qty = 25;
+  lines[1].unit_cost = 23;
+  await confirm(ADMIN, ticketBody({ lines }));
+  assert.deepEqual(metricsOf(row), [3, 2, 0, 0]);
+});
+
+test("log A2: costo con IVA prorrateado sin editar no cuenta; redondeado al centavo tampoco", async () => {
+  startLogCase();
+  // Leido 24.5 sin IVA; la vista previa mostro 24.5 x 1.16 = 28.42; tax_factor llega de pg como texto.
+  const row = logExtraction({ tax_adjusted: true, tax_factor: "1.16000", extracted_lines: [{ ...EXTRACTED[0], unit_cost: 24.5 }, { ...EXTRACTED[1], unit_cost: 32.3 }] });
+  const lines = sourced(ticketBody().lines.slice(0, 2));
+  lines[0].unit_cost = 28.42;
+  lines[1].unit_cost = 37.47; // 37.468 redondeado por el usuario
+  await confirm(ADMIN, ticketBody({ lines }));
+  assert.deepEqual(metricsOf(row), [2, 0, 0, 0]);
+
+  // Con el mismo log, confirmar el costo leido sin IVA SI es una edicion.
+  startLogCase();
+  const raw = logExtraction({ tax_adjusted: true, tax_factor: "1.16000", extracted_lines: [{ ...EXTRACTED[0], unit_cost: 24.5 }] });
+  const rawLines = sourced(ticketBody().lines.slice(0, 1));
+  rawLines[0].unit_cost = 24.5;
+  await confirm(ADMIN, ticketBody({ lines: rawLines }));
+  assert.equal(raw.lines_edited, 1);
+});
+
+test("log A2: linea quitada cuenta en lines_removed", async () => {
+  startLogCase();
+  const row = logExtraction({ extracted_lines: [...EXTRACTED, { name: "BOLSA", qty: 1, unit_cost: 2, match_product_id: null }] });
+  await confirm(ADMIN, ticketBody({ lines: sourced() }));
+  assert.deepEqual(metricsOf(row), [3, 0, 1, 0]);
+});
+
+test("log A2: producto cambiado y match nulo con producto asignado cuentan como override", async () => {
+  startLogCase();
+  const row = logExtraction();
+  const lines = sourced();
+  lines[1].product_id = 3;                                                   // match 2 -> producto 3
+  lines[2] = { product_id: 2, qty: 6, unit_cost: 14, source_index: 2 };     // sin match -> producto 2
+  await confirm(ADMIN, ticketBody({ lines }));
+  assert.deepEqual(metricsOf(row), [3, 0, 0, 2]);
+});
+
+test("log A2: linea agregada a mano (sin source_index) no cuenta como editada ni quitada", async () => {
+  startLogCase();
+  const row = logExtraction({ extracted_lines: EXTRACTED.slice(0, 2) });
+  const lines = sourced(ticketBody().lines.slice(0, 2));
+  lines.push({ product_id: 3, qty: 1, unit_cost: 90 });
+  await confirm(ADMIN, ticketBody({ lines }));
+  assert.deepEqual(metricsOf(row), [3, 0, 0, 0]);
+});
+
+test("log A2: sin source_index en ninguna linea (front viejo): enlaza con metricas NULL", async () => {
+  startLogCase();
+  const row = logExtraction();
+  const { json } = await confirm(ADMIN, ticketBody());
+  assert.equal(row.purchase_ticket_id, json.ticket_id);
+  assert.deepEqual(metricsOf(row), [3, null, null, null]);
+});
+
+test("log A2: sin log previo, de otro negocio o ya enlazado: no se toca nada y la compra pasa", async () => {
+  startLogCase();
+  const other = logExtraction({ business_id: 7 });
+  const linked = logExtraction({ purchase_ticket_id: 99 });
+  const { status } = await confirm(ADMIN, ticketBody({ lines: sourced() }));
+  assert.equal(status, 201);
+  assert.equal(other.purchase_ticket_id, null);
+  assert.equal(linked.purchase_ticket_id, 99);
+  assert.equal(db.queries.filter((q) => /UPDATE purchase_ticket_extractions/.test(q.sql)).length, 0);
+});
+
+test("log A2: con varias extracciones del mismo ticket se enlaza la mas reciente", async () => {
+  startLogCase();
+  const older = logExtraction();
+  const newer = logExtraction();
+  const { json } = await confirm(ADMIN, ticketBody({ lines: sourced() }));
+  assert.equal(older.purchase_ticket_id, null);
+  assert.equal(newer.purchase_ticket_id, json.ticket_id);
+});
+
+test("log A2: si falla el UPDATE la confirmacion responde igual y sus datos quedan", async () => {
+  startLogCase();
+  logExtraction();
+  const { json: expected } = await confirm(ADMIN, ticketBody({ lines: sourced() }));
+  // Created products get a time-based barcode: compare everything else.
+  const core = () => ({
+    tickets: db.state.purchase_tickets, lines: db.state.purchase_ticket_lines, expenses: db.state.expenses,
+    products: db.state.products.map(({ id, stock, cost_price, price, name }) => ({ id, stock, cost_price, price, name })),
+    suppliers: db.state.product_suppliers, history: db.state.product_restock_history.length
+  });
+  const expectedState = JSON.parse(JSON.stringify(core()));
+
+  startLogCase();
+  const row = logExtraction();
+  db.failWhen = (sql) => sql.startsWith("UPDATE purchase_ticket_extractions");
+  const { status, json } = await confirm(ADMIN, ticketBody({ lines: sourced() }));
+  assert.equal(status, 201);
+  assert.deepEqual(json, expected);
+  assert.deepEqual(db.transactions, { begin: 1, commit: 1, rollback: 0 });
+  assert.deepEqual(JSON.parse(JSON.stringify(core())), expectedState);
+  assert.equal(row.purchase_ticket_id, null);
+});
+
+test("source_index: entero >= 0 o ausente/null; otro tipo da 400 sin abrir transaccion", async () => {
+  for (const bad of ["1", -1, 1.5, 100, true, {}]) {
+    startLogCase();
+    const lines = sourced();
+    lines[0].source_index = bad;
+    const { status, json } = await confirm(ADMIN, ticketBody({ lines }));
+    assert.equal(status, 400, JSON.stringify(bad));
+    assert.match(json.message, /source_index/);
+    assert.equal(db.transactions.begin, 0);
+  }
+  startLogCase();
+  const lines = sourced();
+  lines[0].source_index = null;
+  assert.equal((await confirm(ADMIN, ticketBody({ lines }))).status, 201);
 });
 
 // ─── Validation ──────────────────────────────────────────────────────────────

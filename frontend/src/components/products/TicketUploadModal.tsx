@@ -93,6 +93,8 @@ interface TicketDraft {
   // true: el total no se leyo y se prellenó con la suma de las líneas; la
   // sigue mientras el usuario no lo edite.
   totalComputed: boolean;
+  // true: el backend subió los costos de un ticket con IVA desglosado (total / subtotal).
+  taxAdjusted: boolean;
   folio: string | null;
   paymentMethod: TicketPaymentMethod;
   lines: DraftLine[];
@@ -151,6 +153,7 @@ function buildDraft(response: TicketPreviewResponse, hideCosts: boolean): Ticket
     dateDefaulted: !response.ticket.date,
     total: computeTotal ? String(computedTotal) : numberToInput(response.ticket.total),
     totalComputed: computeTotal,
+    taxAdjusted: response.ticket.tax_adjusted === true,
     folio: response.ticket.folio,
     paymentMethod: "cash",
     lines: response.lines.map((line) => {
@@ -259,13 +262,15 @@ function buildConfirmRequest(draft: TicketDraft, acknowledgeDuplicate: boolean):
     folio: draft.folio,
     payment_method: draft.paymentMethod,
     ...(acknowledgeDuplicate ? { acknowledge_possible_duplicate: true } : {}),
+    // source_index: every draft line comes from the extraction (key = preview line index).
     lines: draft.lines.map((line) => (line.selection.kind === "product"
-      ? { product_id: line.selection.product.product_id, new_product: null, qty: Number(line.qty), unit_cost: Number(line.unitCost) }
+      ? { product_id: line.selection.product.product_id, new_product: null, qty: Number(line.qty), unit_cost: Number(line.unitCost), source_index: line.key }
       : {
         product_id: null,
         new_product: { name: line.newName.trim(), sale_price: Number(line.newSalePrice), category: line.newCategory.trim() },
         qty: Number(line.qty),
-        unit_cost: Number(line.unitCost)
+        unit_cost: Number(line.unitCost),
+        source_index: line.key
       }))
   };
 }
@@ -1248,6 +1253,11 @@ export function TicketUploadModal({ token, hideCosts, canConfirm, onClose }: Tic
               <p role="note" style={{ ...ticketWarningStyle, margin: 0 }}>
                 El total del ticket ({currency(Number(draft.total))}) y la suma de las líneas ({currency(linesTotalOf(draft))}) no coinciden.
                 Puede deberse a impuestos o descuentos. El egreso se registrará por el total del ticket.
+              </p>
+            ) : null}
+            {!hideCosts && draft.taxAdjusted ? (
+              <p className="muted" role="note" style={{ margin: 0, fontSize: "0.85rem" }}>
+                Los costos se ajustaron para incluir el IVA desglosado en el ticket. Puedes editarlos.
               </p>
             ) : null}
 

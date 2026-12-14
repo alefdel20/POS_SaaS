@@ -201,6 +201,57 @@ function findBoundaryDuplicates(lines, imageCount) {
   return flags;
 }
 
+// Tickets that break down tax at the end (subtotal + IVA) print line prices
+// without tax; costs are stored WITH tax, so those lines are scaled up.
+// TAX_MATCH_TOLERANCE: the sum of the lines "matches" subtotal or total when
+// within max($1, 0.5% of subtotal). Covers per-line cent rounding and unit
+// costs the model derived as amount / qty; a 16% IVA gap is 32x wider. When
+// the gap is so small that the lines are near both subtotal and total
+// (tiny tax or tickets under ~$7), nothing is adjusted.
+// TAX_FACTOR_*: total / subtotal must be in [1.005, 1.17]: above 16% IVA
+// (+ slack for rounding) means IEPS, tips or a misread; below 0.5% is noise.
+// Never adjusts twice: adjusted lines already add up to total, which is checked first.
+// shortcut: the tax is prorated over EVERY line, so tickets mixing taxed, exempt,
+// tasa 0 or IEPS items get tax spread onto items that carry none; a per-line
+// tax_rate would fix it if purchase_ticket_extractions shows it happens often.
+const TAX_MATCH_TOLERANCE_MIN = 1;
+const TAX_MATCH_TOLERANCE_RATIO = 0.005;
+const TAX_FACTOR_MIN = 1.005;
+const TAX_FACTOR_MAX = 1.17;
+
+function roundTo(value, scale) {
+  const factor = 10 ** scale;
+  return Math.round((value + Number.EPSILON) * factor) / factor;
+}
+
+// Returns { lines, taxAdjusted, taxFactor } (taxFactor: the multiplier applied,
+// null when nothing was adjusted). Never mutates ticket.
+function applyTicketTax(ticket) {
+  const { lines, total, subtotal, tax_total: taxTotal } = ticket;
+  const unchanged = { lines, taxAdjusted: false, taxFactor: null };
+  if (!lines.length || !(total > 0) || !(subtotal > 0) || !(taxTotal > 0)) return unchanged;
+  if (lines.some((line) => line.qty === null || line.unit_cost === null)) return unchanged;
+
+  const linesSum = lines.reduce((sum, line) => sum + line.qty * line.unit_cost, 0);
+  const tolerance = Math.max(TAX_MATCH_TOLERANCE_MIN, subtotal * TAX_MATCH_TOLERANCE_RATIO);
+  const near = (a, b) => Math.abs(a - b) <= tolerance;
+  const factor = total / subtotal;
+  // Prices already include tax, the breakdown does not add up (discounts, IEPS),
+  // or the lines are not the subtotal: keep today's behavior and its warning.
+  if (near(linesSum, total) || !near(linesSum, subtotal) || !near(subtotal + taxTotal, total)) return unchanged;
+  if (factor < TAX_FACTOR_MIN || factor > TAX_FACTOR_MAX) return unchanged;
+
+  // Scaled by total / linesSum (≈ total / subtotal, checked above) so the
+  // adjusted lines add up to the ticket total to the cent: no mismatch warning.
+  // 5 decimals = purchase_ticket_lines.unit_cost NUMERIC(12, 5).
+  const applied = total / linesSum;
+  return {
+    lines: lines.map((line) => ({ ...line, unit_cost: roundTo(line.unit_cost * applied, 5) })),
+    taxAdjusted: true,
+    taxFactor: applied
+  };
+}
+
 async function buildTicketPreview(actor, ticket, { imageSha256, imageCount = 1, hideCosts }) {
   const businessId = requireActorBusinessId(actor);
 
@@ -236,6 +287,7 @@ async function buildTicketPreview(actor, ticket, { imageSha256, imageCount = 1, 
   const context = buildMatchContext(products, catalogRows);
   // Computed before costs are hidden: the cost comparison still applies for cajero.
   const duplicates = findBoundaryDuplicates(ticket.lines, imageCount);
+  const { lines, taxAdjusted } = applyTicketTax(ticket);
 
   const preview = {
     ticket: {
@@ -244,10 +296,11 @@ async function buildTicketPreview(actor, ticket, { imageSha256, imageCount = 1, 
       total: ticket.total,
       folio: ticket.folio,
       image_sha256: imageSha256,
-      image_count: imageCount
+      image_count: imageCount,
+      tax_adjusted: taxAdjusted
     },
     supplier_candidates: supplierCandidates,
-    lines: ticket.lines.map((line, index) => ({
+    lines: lines.map((line, index) => ({
       index,
       raw_name: line.name,
       qty: line.qty,
@@ -275,5 +328,6 @@ module.exports = {
   buildMatchContext,
   matchLine,
   findBoundaryDuplicates,
+  applyTicketTax,
   buildTicketPreview
 };

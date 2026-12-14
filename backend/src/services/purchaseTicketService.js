@@ -17,11 +17,13 @@ const nullable = (schema) => ({ anyOf: [schema, { type: "null" }] });
 const TICKET_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["supplier_name", "date", "total", "folio", "lines"],
+  required: ["supplier_name", "date", "total", "subtotal", "tax_total", "folio", "lines"],
   properties: {
     supplier_name: nullable({ type: "string" }),
     date: nullable({ type: "string", format: "date" }),
     total: nullable({ type: "number" }),
+    subtotal: nullable({ type: "number" }),
+    tax_total: nullable({ type: "number" }),
     folio: nullable({ type: "string" }),
     lines: {
       type: "array",
@@ -50,9 +52,10 @@ const TICKET_SYSTEM_PROMPT = [
   "- supplier_name: nombre comercial o razón social de quien emite el ticket.",
   "- date: fecha de emisión en formato AAAA-MM-DD.",
   "- total: importe total pagado, como número sin símbolo de moneda.",
+  "- subtotal y tax_total: solo si el ticket los muestra desglosados al final (subtotal antes de impuestos y el importe total de impuestos, por ejemplo IVA). Si el ticket no los muestra, usa null. No los calcules.",
   "- folio: número de ticket, folio o nota.",
-  "- lines: un elemento por producto comprado. name es la descripción tal como aparece; qty es la cantidad; unit_cost es el precio unitario final pagado, con IVA incluido, tal como aparece impreso en la línea (si solo aparece el importe de la línea, divídelo entre la cantidad); sku y barcode solo si aparecen impresos.",
-  "- Si el ticket desglosa el IVA al final (subtotal + IVA), usa el precio impreso en cada línea tal cual: no calcules, sumes ni quites impuestos por tu cuenta.",
+  "- lines: un elemento por producto comprado. name es la descripción tal como aparece; qty es la cantidad; unit_cost es el precio unitario tal como aparece impreso en la línea (si solo aparece el importe de la línea, divídelo entre la cantidad); sku y barcode solo si aparecen impresos.",
+  "- No sumes, quites ni calcules impuestos en ningún precio: transcribe los importes como están impresos.",
   "- Si un dato no se ve o no es legible, usa null. No inventes ni completes datos.",
   "- Si la imagen no es un ticket de compra, devuelve lines vacío y los demás campos en null."
 ].join("\n");
@@ -102,10 +105,11 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function assertExactKeys(value, keys, path) {
+// optionalKeys may be absent (older outputs); any other key must match exactly.
+function assertExactKeys(value, keys, path, optionalKeys = []) {
   if (!isPlainObject(value)) throw invalidTicket(path, "debe ser un objeto");
   const actual = Object.keys(value);
-  const extra = actual.find((key) => !keys.includes(key));
+  const extra = actual.find((key) => !keys.includes(key) && !optionalKeys.includes(key));
   if (extra) throw invalidTicket(`${path}.${extra}`, "no está permitido");
   const missing = keys.find((key) => !actual.includes(key));
   if (missing) throw invalidTicket(`${path}.${missing}`, "es requerido");
@@ -157,7 +161,7 @@ function readImageIndex(value, path, imageCount) {
 function validateTicketExtraction(data, { imageCount = 1 } = {}) {
   const multi = imageCount > 1;
   const lineKeys = ["name", "qty", "unit_cost", "sku", "barcode", ...(multi ? ["image_index"] : [])];
-  assertExactKeys(data, ["supplier_name", "date", "total", "folio", "lines"], "ticket");
+  assertExactKeys(data, ["supplier_name", "date", "total", "folio", "lines"], "ticket", ["subtotal", "tax_total"]);
   if (!Array.isArray(data.lines)) throw invalidTicket("ticket.lines", "debe ser una lista");
   if (data.lines.length > TICKET_MAX_LINES) {
     throw invalidTicket("ticket.lines", `supera ${TICKET_MAX_LINES} líneas`);
@@ -182,6 +186,9 @@ function validateTicketExtraction(data, { imageCount = 1 } = {}) {
     supplier_name: readText(data.supplier_name, "ticket.supplier_name", TICKET_TEXT_LIMITS.supplier_name),
     date: readDate(data.date, "ticket.date"),
     total: readNumber(data.total, "ticket.total", { min: 0, max: TICKET_MAX_TOTAL, allowZero: true }),
+    // Only present when the model sent them: an output without them validates as before.
+    ...("subtotal" in data ? { subtotal: readNumber(data.subtotal, "ticket.subtotal", { min: 0, max: TICKET_MAX_TOTAL, allowZero: true }) } : {}),
+    ...("tax_total" in data ? { tax_total: readNumber(data.tax_total, "ticket.tax_total", { min: 0, max: TICKET_MAX_TOTAL, allowZero: true }) } : {}),
     folio: readText(data.folio, "ticket.folio", TICKET_TEXT_LIMITS.folio),
     lines
   };

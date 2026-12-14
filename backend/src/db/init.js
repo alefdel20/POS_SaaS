@@ -572,6 +572,38 @@ async function ensureSchema(client) {
       restock_history_id BIGINT REFERENCES product_restock_history(id)
     )`,
 
+    // Una fila por llamada de "Cargar ticket" (exito o error). extracted_lines trae
+    // precios de proveedores: toda consulta filtra por business_id. Las columnas de
+    // confirmacion (purchase_ticket_id ... confirmed_at) se llenan en una fase posterior.
+    `CREATE TABLE IF NOT EXISTS purchase_ticket_extractions (
+      id BIGSERIAL PRIMARY KEY,
+      business_id INTEGER NOT NULL,
+      user_id INTEGER REFERENCES users(id),
+      user_role VARCHAR(30),
+      provider VARCHAR(30) NOT NULL DEFAULT 'anthropic',
+      model VARCHAR(80),
+      image_count SMALLINT NOT NULL,
+      image_sha256 CHAR(64),
+      status VARCHAR(20) NOT NULL CHECK (status IN ('ok', 'unreadable', 'error')),
+      error_code VARCHAR(40),
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      latency_ms INTEGER,
+      lines_extracted SMALLINT NOT NULL DEFAULT 0,
+      lines_matched SMALLINT,
+      total_read BOOLEAN,
+      extracted_lines JSONB,
+      purchase_ticket_id BIGINT REFERENCES purchase_tickets(id),
+      lines_confirmed SMALLINT,
+      lines_edited SMALLINT,
+      lines_removed SMALLINT,
+      products_overridden SMALLINT,
+      confirmed_at TIMESTAMP,
+      tax_adjusted BOOLEAN,
+      tax_factor NUMERIC(8, 5),
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    )`,
+
     `CREATE TABLE IF NOT EXISTS support_access_logs (
       id SERIAL PRIMARY KEY,
       actor_user_id INTEGER NOT NULL REFERENCES users(id),
@@ -964,6 +996,8 @@ async function ensureSchema(client) {
     "ALTER TABLE product_restock_history ADD COLUMN IF NOT EXISTS product_name_snapshot VARCHAR(200) NOT NULL DEFAULT ''",
     "ALTER TABLE product_restock_history ADD COLUMN IF NOT EXISTS category_snapshot VARCHAR(120) NOT NULL DEFAULT ''",
     "ALTER TABLE product_restock_history ADD COLUMN IF NOT EXISTS supplier_name_snapshot VARCHAR(200) NOT NULL DEFAULT ''",
+    "ALTER TABLE purchase_ticket_extractions ADD COLUMN IF NOT EXISTS tax_adjusted BOOLEAN",
+    "ALTER TABLE purchase_ticket_extractions ADD COLUMN IF NOT EXISTS tax_factor NUMERIC(8, 5)",
     "ALTER TABLE medical_preventive_events ADD COLUMN IF NOT EXISTS updated_by INTEGER REFERENCES users(id)",
     "ALTER TABLE medical_preventive_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT NOW()",
     "ALTER TABLE medical_preventive_events ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT NOW()",
@@ -2383,6 +2417,8 @@ async function ensureConstraints(client) {
     "CREATE INDEX IF NOT EXISTS idx_purchase_tickets_business_duplicate ON purchase_tickets(business_id, supplier_id, ticket_date, total) WHERE status = 'confirmed'",
     "CREATE INDEX IF NOT EXISTS idx_purchase_ticket_lines_business_ticket ON purchase_ticket_lines(business_id, ticket_id)",
     "CREATE INDEX IF NOT EXISTS idx_purchase_ticket_lines_business_product ON purchase_ticket_lines(business_id, product_id)",
+    "CREATE INDEX IF NOT EXISTS idx_pt_extractions_business_created ON purchase_ticket_extractions(business_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_pt_extractions_business_hash ON purchase_ticket_extractions(business_id, image_sha256) WHERE purchase_ticket_id IS NULL",
     "CREATE INDEX IF NOT EXISTS idx_sales_credit_customer_name ON sales(business_id, LOWER(customer_name)) WHERE payment_method = 'credit' AND COALESCE(status, 'completed') <> 'cancelled'",
     "CREATE INDEX IF NOT EXISTS idx_sales_credit_customer_phone ON sales(business_id, customer_phone) WHERE payment_method = 'credit' AND COALESCE(status, 'completed') <> 'cancelled'",
     "CREATE INDEX IF NOT EXISTS idx_company_profiles_business_id ON company_profiles(business_id)",

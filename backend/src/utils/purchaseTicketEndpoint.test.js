@@ -21,7 +21,8 @@ const express = require("express");
 const pool = require("../db/pool");
 const productRoutes = require("../routes/productRoutes");
 const { normalizeLookup, stripAccents } = require("./textLookup");
-const { rankSupplierCandidates, buildMatchContext, matchLine, stripLegalSuffix, SIMILARITY_MATCH, SIMILARITY_SUGGEST } = require("../services/purchaseTicketMatchService");
+const { rankSupplierCandidates, buildMatchContext, matchLine, stripLegalSuffix, applyTicketTax, SIMILARITY_MATCH, SIMILARITY_SUGGEST } = require("../services/purchaseTicketMatchService");
+const { parseConfirmBody } = require("../services/purchaseTicketConfirmService");
 const { parseTicketText, similarityScore } = require("./ticketLineSimilarity");
 
 // ─── Fake Anthropic ──────────────────────────────────────────────────────────
@@ -111,7 +112,9 @@ function resetDb({
     queries: [],
     subscriptions: { 6: { plan_name: plan, plan_type: "monthly", trial_expired: trialExpired }, 7: { plan_name: "Premium", plan_type: "monthly", trial_expired: false } },
     profiles: { 6: { business_id: 6, profile_key: "default", general_settings: settings }, 7: { business_id: 7, profile_key: "default", general_settings: { ticket_ai_enabled: true } } },
-    usage: { 6: tokensUsed, 7: 0 }
+    usage: { 6: tokensUsed, 7: 0 },
+    extractions: [],
+    failExtractionLog: false
   };
 }
 
@@ -131,6 +134,11 @@ async function fakeQuery(sql, params = []) {
   }
   if (/INSERT INTO ai_token_usage/.test(sql)) {
     state.usage[businessId] += params[3];
+    return { rows: [], rowCount: 1 };
+  }
+  if (/INSERT INTO purchase_ticket_extractions/.test(sql)) {
+    if (state.failExtractionLog) throw new Error("relation purchase_ticket_extractions does not exist");
+    state.extractions.push(params);
     return { rows: [], rowCount: 1 };
   }
   if (/FROM suppliers/.test(sql)) {
@@ -316,7 +324,8 @@ test("admin: vista previa completa con emparejamiento por cada metodo", async ()
     total: 912.5,
     folio: "A-1029",
     image_sha256: require("crypto").createHash("sha256").update(PNG_BYTES).digest("hex"),
-    image_count: 1
+    image_count: 1,
+    tax_adjusted: false
   });
   // Exact (normalized) first, then containment; the inactive supplier and
   // business 7's identical name never appear.
@@ -368,8 +377,8 @@ test("aislamiento: toda consulta lleva el business_id del actor como $1", async 
   await extract({ role: "gerente" });
   assert.ok(state.queries.length > 0);
   for (const { sql, params } of state.queries) {
-    // The token upsert binds business_id as $1 in VALUES.
-    if (!/INSERT INTO ai_token_usage/.test(sql)) assert.match(sql, /business_id = \$1/, sql);
+    // The token upsert and the extraction log bind business_id as $1 in VALUES.
+    if (!/INSERT INTO (ai_token_usage|purchase_ticket_extractions)/.test(sql)) assert.match(sql, /business_id = \$1/, sql);
     assert.equal(params[0], 6, sql);
   }
   // Catalog only for the top supplier candidate of this business.
@@ -378,13 +387,15 @@ test("aislamiento: toda consulta lleva el business_id del actor como $1", async 
   assert.deepEqual(catalog[0].params, [6, 10]);
 });
 
-test("sin escrituras salvo ai_token_usage; los tokens se suman al negocio", async () => {
+test("sin escrituras salvo ai_token_usage y el log de extraccion; los tokens se suman al negocio", async () => {
   startCase();
   await extract({ role: "admin" });
   const written = writes();
-  assert.equal(written.length, 1);
+  assert.equal(written.length, 2);
   assert.match(written[0].sql, /INSERT INTO ai_token_usage/);
+  assert.match(written[1].sql, /INSERT INTO purchase_ticket_extractions/);
   assert.equal(written[0].params[0], 6);
+  assert.equal(written[1].params[0], 6);
   assert.equal(state.usage[6], 1680);
   assert.equal(state.usage[7], 0);
 });
@@ -404,7 +415,8 @@ test("extraccion fallida: 422 generico y los tokens cobrados se registran", asyn
     assert.equal(status, 422);
     assert.match(json.message, /No se pudo leer el ticket/);
     assert.equal(state.usage[6], 1680);
-    assert.equal(writes().length, 1);
+    assert.equal(writes().length, 2);
+    assert.equal(state.extractions[0][6], "error");
     // No preview reads after a failed extraction.
     assert.equal(state.queries.some((q) => /FROM (products|suppliers)/.test(q.sql)), false);
   }
@@ -418,7 +430,217 @@ test("error de la API: 502 sin detalles internos y sin tokens", async () => {
   const { status, json } = await extract({ role: "admin" });
   assert.equal(status, 502);
   assert.doesNotMatch(json.message, /Anthropic|Overloaded/);
-  assert.equal(writes().length, 0);
+  // Only the extraction log: no tokens to bill.
+  assert.equal(writes().length, 1);
+  assert.equal(state.extractions[0][6], "error");
+});
+
+// ─── Extraction log (purchase_ticket_extractions) ───────────────────────────
+// params: 0 business_id, 1 user_id, 2 user_role, 3 model, 4 image_count, 5 image_sha256,
+// 6 status, 7 error_code, 8 input_tokens, 9 output_tokens, 10 latency_ms,
+// 11 lines_extracted, 12 lines_matched, 13 total_read, 14 extracted_lines,
+// 15 tax_adjusted, 16 tax_factor
+
+test("log de extraccion: exito con tokens, latencia, renglones y matches", async () => {
+  startCase();
+  const { status, json } = await extract({ role: "cajero" });
+  assert.equal(status, 200);
+  assert.equal(state.extractions.length, 1);
+  const row = state.extractions[0];
+  assert.equal(row[0], 6);
+  assert.equal(row[2], "cajero");
+  assert.equal(row[3], require("../services/llmService").getModelName("vision"));
+  assert.equal(row[4], 1);
+  assert.equal(row[5], json.ticket.image_sha256);
+  assert.equal(row[6], "ok");
+  assert.equal(row[7], null);
+  assert.equal(row[8], 1500);
+  assert.equal(row[9], 180);
+  assert.ok(Number.isInteger(row[10]) && row[10] >= 0);
+  assert.equal(row[11], TICKET.lines.length);
+  assert.equal(row[12], json.lines.filter((line) => line.match).length);
+  assert.equal(row[13], true);
+  const lines = JSON.parse(row[14]);
+  assert.equal(lines.length, TICKET.lines.length);
+  // Costs are logged server side even though cajero never receives them.
+  assert.equal(lines[0].unit_cost, TICKET.lines[0].unit_cost);
+  assert.equal("unit_cost" in json.lines[0], false);
+  assert.deepEqual(lines.map((line) => line.match_product_id), json.lines.map((line) => line.match?.product_id ?? null));
+  assert.deepEqual(Object.keys(lines[0]), ["name", "qty", "unit_cost", "match_product_id"]);
+});
+
+test("log de extraccion: foto que no es ticket (lineas vacias) queda como unreadable", async () => {
+  resetDb();
+  anthropicReply({ supplier_name: null, date: null, total: null, folio: null, lines: [] });
+  const { status } = await extract({ role: "admin" });
+  assert.equal(status, 200);
+  const row = state.extractions[0];
+  assert.equal(row[6], "unreadable");
+  assert.equal(row[11], 0);
+  assert.equal(row[12], 0);
+  assert.equal(row[13], false);
+});
+
+test("log de extraccion: error del modelo con su codigo y tokens cobrados", async () => {
+  resetDb();
+  anthropicReply(null, { stopReason: "max_tokens", text: "{\"supplier_name\": \"Abarr" });
+  const { status } = await extract({ role: "gerente" });
+  assert.equal(status, 422);
+  assert.equal(state.extractions.length, 1);
+  const row = state.extractions[0];
+  assert.equal(row[6], "error");
+  assert.equal(row[7], "AI_MAX_TOKENS");
+  assert.equal(row[8], 1500);
+  assert.equal(row[9], 180);
+  assert.equal(row[11], 0);
+  assert.equal(row[12], null);
+  assert.equal(row[13], null);
+  assert.equal(row[14], null);
+  assert.equal(row[15], null);
+  assert.equal(row[16], null);
+});
+
+test("log de extraccion: si el INSERT falla, la respuesta y los tokens siguen igual", async () => {
+  startCase();
+  state.failExtractionLog = true;
+  const ok = await extract({ role: "admin" });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.lines.length, TICKET.lines.length);
+  assert.equal(state.usage[6], 1680);
+
+  resetDb();
+  state.failExtractionLog = true;
+  anthropicReply(null, { stopReason: "refusal", text: "" });
+  const failed = await extract({ role: "admin" });
+  assert.equal(failed.status, 422);
+  assert.match(failed.json.message, /No se pudo leer el ticket/);
+});
+
+// ─── IVA desglosado (applyTicketTax) ─────────────────────────────────────────
+
+// 12 x 24.50 + 5 x 32.30 = 455.50 before tax; 16% IVA = 72.88; total 528.38.
+const TAX_LINES = [
+  { name: "Leche entera 1L", qty: 12, unit_cost: 24.5, sku: null, barcode: null },
+  { name: "Pan blanco", qty: 5, unit_cost: 32.3, sku: null, barcode: null }
+];
+const BROKEN_DOWN = { supplier_name: null, date: null, folio: null, total: 528.38, subtotal: 455.5, tax_total: 72.88, lines: TAX_LINES };
+
+// totals_match exactly as the confirmation computes it (parseConfirmBody).
+function totalsMatch(total, lines) {
+  const input = parseConfirmBody({
+    image_sha256: "a".repeat(64),
+    ticket_date: "2026-10-10",
+    total,
+    lines: lines.map((line) => ({ product_id: 1, qty: line.qty, unit_cost: line.unit_cost }))
+  });
+  return input.total === input.linesTotal;
+}
+
+test("IVA incluido (las lineas suman el total): sin ajuste aunque traiga desglose", () => {
+  const included = TAX_LINES.map((line) => ({ ...line, unit_cost: line.unit_cost * 1.16 }));
+  const result = applyTicketTax({ ...BROKEN_DOWN, lines: included });
+  assert.equal(result.taxAdjusted, false);
+  assert.equal(result.lines, included);
+});
+
+test("ticket desglosado: unit_cost x total/subtotal, tax_adjusted y cuadre exacto", () => {
+  const result = applyTicketTax(BROKEN_DOWN);
+  assert.equal(result.taxAdjusted, true);
+  assert.equal(result.taxFactor, 528.38 / 455.5);
+  assert.deepEqual(result.lines.map((line) => line.unit_cost), [28.42, 37.468]);
+  assert.equal(totalsMatch(BROKEN_DOWN.total, result.lines), true);
+  // Sin ajuste el cuadre fallaba (el problema original).
+  assert.equal(totalsMatch(BROKEN_DOWN.total, TAX_LINES), false);
+  // No muta el ticket original (extracted_lines conserva lo leido).
+  assert.equal(TAX_LINES[0].unit_cost, 24.5);
+});
+
+test("subtotal o tax_total null/0, total null o renglon sin costo: sin ajuste", () => {
+  const cases = [
+    { ...BROKEN_DOWN, subtotal: null },
+    { ...BROKEN_DOWN, tax_total: null },
+    { ...BROKEN_DOWN, subtotal: undefined, tax_total: undefined },
+    { ...BROKEN_DOWN, subtotal: 0 },
+    { ...BROKEN_DOWN, tax_total: 0 },
+    { ...BROKEN_DOWN, total: null },
+    { ...BROKEN_DOWN, lines: [] },
+    { ...BROKEN_DOWN, lines: [TAX_LINES[0], { ...TAX_LINES[1], unit_cost: null }] }
+  ];
+  for (const ticket of cases) {
+    const result = applyTicketTax(ticket);
+    assert.equal(result.taxAdjusted, false, JSON.stringify(ticket).slice(0, 90));
+    assert.equal(result.taxFactor, null);
+  }
+});
+
+test("factor fuera de rango, desglose que no suma o lineas que no son el subtotal: sin ajuste", () => {
+  const lines = [{ name: "Caja", qty: 1, unit_cost: 100, sku: null, barcode: null }];
+  const cases = [
+    { total: 125, subtotal: 100, tax_total: 25, lines },     // 1.25 > 1.17 (IEPS, propina o mala lectura)
+    { total: 100.3, subtotal: 100, tax_total: 0.3, lines },  // 1.003 < 1.005: ruido
+    { total: 124, subtotal: 100, tax_total: 16, lines },     // subtotal + IVA != total (IEPS, descuento)
+    { total: 580, subtotal: 500, tax_total: 80, lines }      // las lineas no son el subtotal (falta un renglon)
+  ];
+  for (const ticket of cases) assert.equal(applyTicketTax(ticket).taxAdjusted, false, JSON.stringify(ticket));
+});
+
+test("redondeo: costos derivados (importe / cantidad) siguen cuadrando totals_match", () => {
+  // Impresos: 3 x 33.33 (99.99) y 7 x 14.2857 (100.00); subtotal 200.00, IVA 32.00, total 232.00.
+  const ticket = {
+    total: 232,
+    subtotal: 200,
+    tax_total: 32,
+    lines: [
+      { name: "A", qty: 3, unit_cost: 33.33, sku: null, barcode: null },
+      { name: "B", qty: 7, unit_cost: 14.2857, sku: null, barcode: null }
+    ]
+  };
+  const result = applyTicketTax(ticket);
+  assert.equal(result.taxAdjusted, true);
+  assert.equal(totalsMatch(232, result.lines), true);
+  for (const line of result.lines) assert.ok(Number.isInteger(Math.round(line.unit_cost * 1e5)) && String(line.unit_cost).split(".")[1].length <= 5);
+});
+
+test("el ajuste nunca se aplica dos veces", () => {
+  const once = applyTicketTax(BROKEN_DOWN);
+  const twice = applyTicketTax({ ...BROKEN_DOWN, lines: once.lines });
+  assert.equal(twice.taxAdjusted, false);
+  assert.deepEqual(twice.lines, once.lines);
+});
+
+test("endpoint: ticket desglosado ajusta costos para admin; cajero sin costos; el log guarda lo leido", async () => {
+  resetDb();
+  anthropicReply(BROKEN_DOWN);
+  const admin = await extract({ role: "admin" });
+  assert.equal(admin.status, 200);
+  assert.equal(admin.json.ticket.tax_adjusted, true);
+  assert.deepEqual(admin.json.lines.map((line) => line.unit_cost), [28.42, 37.468]);
+  assert.deepEqual(JSON.parse(state.extractions[0][14]).map((line) => line.unit_cost), [24.5, 32.3]);
+
+  resetDb();
+  anthropicReply(BROKEN_DOWN);
+  const cajero = await extract({ role: "cajero" });
+  assert.equal(cajero.status, 200);
+  assert.equal("total" in cajero.json.ticket, false);
+  assert.equal(cajero.json.lines.some((line) => "unit_cost" in line), false);
+});
+
+test("log de extraccion: tax_adjusted y tax_factor se guardan; nunca van al cliente", async () => {
+  resetDb();
+  anthropicReply(BROKEN_DOWN);
+  const adjusted = await extract({ role: "admin" });
+  assert.equal(adjusted.status, 200);
+  assert.equal(state.extractions[0][15], true);
+  assert.equal(state.extractions[0][16], 528.38 / 455.5);
+  assert.equal(adjusted.json.ticket.tax_adjusted, true);
+  assert.equal(JSON.stringify(adjusted.json).includes("tax_factor"), false);
+
+  startCase();
+  const plain = await extract({ role: "admin" });
+  assert.equal(plain.status, 200);
+  assert.equal(state.extractions[0][15], false);
+  assert.equal(state.extractions[0][16], null);
+  assert.equal(JSON.stringify(plain.json).includes("tax_factor"), false);
 });
 
 // ─── Matching units ──────────────────────────────────────────────────────────
