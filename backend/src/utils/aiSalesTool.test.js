@@ -11,6 +11,7 @@ const { executeTool } = require("./aiFunctions");
 const { getBusinessContext, buildSystemPrompt } = require("./aiContextBuilder");
 
 const ADMIN = { id: 42, business_id: 7, role: "admin" };
+const KIT_NOTE = "No incluye piezas vendidas dentro de kits o combos.";
 
 // Two cut days that add up to the April 2026 report: 15 sales, $637 collected,
 // $269 of it credit payments (inside cash), $299 sold on credit still pending.
@@ -159,7 +160,7 @@ test("getProductSales: filtra por negocio, excluye canceladas y kits, rango de f
   assert.deepEqual(result.total_por_unidad, { pieza: 12 });
   assert.equal(
     result.resumen_texto,
-    "Del 2026-10-16 al 2026-10-19 se vendieron 12 piezas de productos cuyo nombre contiene \"coca\" (sin contar canceladas). Detalle: Coca-Cola 600 ml: 12 piezas."
+    "Del 2026-10-16 al 2026-10-19 se vendieron 12 piezas de productos cuyo nombre contiene \"coca\" (sin contar canceladas). Detalle: Coca-Cola 600 ml: 12 piezas. " + KIT_NOTE
   );
 });
 
@@ -170,7 +171,7 @@ test("getProductSales: aislamiento por business_id (usa el del actor, no uno de 
   assert.ok(!queries[0].params.includes(99));
 });
 
-test("getProductSales: varias presentaciones suman en la misma unidad", async () => {
+test("getProductSales: varias presentaciones suman en la misma unidad y se da la cifra de cada una", async () => {
   mockPool([
     { name: "Coca-Cola 600 ml", unit: "pieza", quantity: "10" },
     { name: "Coca-Cola 2 L", unit: "pieza", quantity: "4" },
@@ -182,8 +183,8 @@ test("getProductSales: varias presentaciones suman en la misma unidad", async ()
   assert.equal(result.detalle_por_presentacion.length, 3);
   assert.equal(
     result.resumen_texto,
-    "El 2026-10-19 se vendieron 15 piezas de productos cuyo nombre contiene \"coca\" (sin contar canceladas). " +
-    "Detalle: Coca-Cola 600 ml: 10 piezas; Coca-Cola 2 L: 4 piezas; Coca-Cola Light 355 ml: 1 pieza."
+    "\"coca\" coincide con 3 productos distintos. Cifra por producto: Coca-Cola 600 ml: 10 piezas; Coca-Cola 2 L: 4 piezas; Coca-Cola Light 355 ml: 1 pieza. " +
+    "El 2026-10-19 se vendieron 15 piezas en total entre los 3 productos (sin contar canceladas). " + KIT_NOTE
   );
 });
 
@@ -196,7 +197,7 @@ test("getProductSales: unidades mixtas nunca se suman entre sí", async () => {
   const result = await executeTool("getProductSales", { product_name: "queso", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
 
   assert.deepEqual(result.total_por_unidad, { kg: 2.75, pieza: 3 });
-  assert.match(result.resumen_texto, /se vendieron 2\.75 kg y 3 piezas de productos/);
+  assert.match(result.resumen_texto, /se vendieron 2\.75 kg y 3 piezas en total entre los 2 productos/);
 });
 
 test("getProductSales: sin coincidencias dice qué nombre se buscó", async () => {
@@ -206,7 +207,7 @@ test("getProductSales: sin coincidencias dice qué nombre se buscó", async () =
   assert.deepEqual(result.total_por_unidad, {});
   assert.equal(
     result.resumen_texto,
-    "El 2026-10-19 no hay ventas (sin contar canceladas) de productos cuyo nombre contenga \"pepsi light\". Si en el catálogo tiene otro nombre, pregunta al usuario cómo se llama."
+    "El 2026-10-19 no hay ventas (sin contar canceladas) de productos cuyo nombre contenga \"pepsi light\". Si en el catálogo tiene otro nombre, pregunta al usuario cómo se llama. " + KIT_NOTE
   );
 });
 
@@ -232,8 +233,84 @@ test("getProductSales: más de 30 productos recorta el detalle pero el total inc
   assert.equal(result.detalle_por_presentacion.length, 30);
   assert.equal(result.productos_no_listados, 5);
   assert.deepEqual(result.total_por_unidad, { pieza: 70 });
-  assert.match(result.resumen_texto, /^Del 2026-10-01 al 2026-10-31 se vendieron 70 piezas/);
-  assert.match(result.resumen_texto, /; y 5 producto\(s\) más incluidos en el total\.$/);
+  assert.match(result.resumen_texto, /^"refresco" coincide con 35 productos distintos\. Cifra por producto: /);
+  assert.match(result.resumen_texto, /; y 5 producto\(s\) más incluidos en el total\. Del 2026-10-01 al 2026-10-31 se vendieron 70 piezas en total entre los 35 productos/);
+});
+
+// Las devoluciones se restan en SQL; con el pool falso se revisa la forma de la consulta.
+function returnsSubquery(sql) {
+  const match = sql.match(/LEFT JOIN \(([\s\S]*?)\) ret ON ret\.sale_item_id = si\.id/);
+  assert.ok(match, "falta el LEFT JOIN de devoluciones por sale_item_id");
+  return match[1];
+}
+
+test("getProductSales: devolución aprobada resta del total", async () => {
+  // 10 vendidas - 3 devueltas (aprobada): la consulta ya entrega el neto.
+  const queries = mockPool([{ name: "Coca-Cola 600 ml", unit: "pieza", quantity: "7" }]);
+  const result = await executeTool("getProductSales", { product_name: "coca", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  const { sql } = queries[0];
+  assert.match(sql, /SUM\(si\.quantity - COALESCE\(ret\.returned, 0\)\) AS quantity/);
+  const sub = returnsSubquery(sql);
+  assert.match(sub, /SUM\(ri\.quantity_returned\) AS returned/);
+  assert.match(sub, /JOIN returns r ON r\.id = ri\.return_id AND r\.business_id = ri\.business_id/);
+  assert.match(sub, /ri\.business_id = \$1/);
+  assert.match(sub, /r\.status = 'approved'/);
+  assert.match(sub, /GROUP BY ri\.sale_item_id/);
+  assert.deepEqual(result.total_por_unidad, { pieza: 7 });
+});
+
+test("getProductSales: devoluciones pendientes y rechazadas no restan", async () => {
+  const queries = mockPool([]);
+  await executeTool("getProductSales", { product_name: "coca", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  const { sql } = queries[0];
+  const sub = returnsSubquery(sql);
+  // Único filtro de estado: approved. pending y rejected no entran a la suma.
+  assert.deepEqual(sub.match(/r\.status\s*(=|IN|<>|!=)[^\n]*/g), ["r.status = 'approved'"]);
+  assert.doesNotMatch(sql, /pending|rejected/);
+  // Solo la subconsulta aprobada resta: no hay otra lectura de returns.
+  assert.equal(sql.match(/return_items/g).length, 1);
+});
+
+test("getProductSales: venta antigua sin unidad usa la del producto", async () => {
+  const queries = mockPool([{ name: "Queso Oaxaca", unit: "kg", quantity: "3.5" }]);
+  const result = await executeTool("getProductSales", { product_name: "queso oaxaca", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  assert.match(queries[0].sql, /COALESCE\(NULLIF\(si\.unidad_de_venta, ''\), p\.unidad_de_venta, 'pieza'\) AS unit/);
+  assert.match(queries[0].sql, /GROUP BY 1, 2/);
+  assert.deepEqual(result.total_por_unidad, { kg: 3.5 });
+  assert.match(result.resumen_texto, /se vendieron 3\.5 kg de productos/);
+  assert.doesNotMatch(result.resumen_texto, /\d piezas?\b/);
+});
+
+test("getProductSales: la advertencia de kits va en resumen_texto (y sigue en instrucciones)", async () => {
+  mockPool([{ name: "Coca-Cola 600 ml", unit: "pieza", quantity: "2" }]);
+  const single = await executeTool("getProductSales", { product_name: "coca", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  assert.ok(single.resumen_texto.endsWith(KIT_NOTE));
+  assert.match(single.instrucciones, /No incluye piezas vendidas dentro de kits o combos/);
+
+  mockPool([{ name: "A coca", unit: "pieza", quantity: "1" }, { name: "B coca", unit: "pieza", quantity: "1" }]);
+  const multi = await executeTool("getProductSales", { product_name: "coca", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  assert.ok(multi.resumen_texto.endsWith(KIT_NOTE));
+
+  mockPool([]);
+  const none = await executeTool("getProductSales", { product_name: "coca", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  assert.ok(none.resumen_texto.endsWith(KIT_NOTE));
+});
+
+test("getProductSales: varios productos dice cuántos primero y da la cifra de cada uno antes del total", async () => {
+  mockPool([
+    { name: "Coca-Cola 600 ml", unit: "pieza", quantity: "10" },
+    { name: "Cocada", unit: "pieza", quantity: "2" },
+    { name: "Cocada", unit: "kg", quantity: "0.5" }
+  ]);
+  const result = await executeTool("getProductSales", { product_name: "coca", date: "2026-10-19" }, 7, ADMIN.id, ADMIN);
+  // Cocada en dos unidades sigue siendo un solo producto.
+  assert.match(result.resumen_texto, /^"coca" coincide con 2 productos distintos\. /);
+  const perProduct = result.resumen_texto.indexOf("Cifra por producto: Coca-Cola 600 ml: 10 piezas; Cocada: 2 piezas; Cocada: 0.5 kg.");
+  const total = result.resumen_texto.indexOf("El 2026-10-19 se vendieron 12 piezas y 0.5 kg en total entre los 2 productos (sin contar canceladas).");
+  assert.ok(perProduct > 0, result.resumen_texto);
+  assert.ok(total > perProduct, result.resumen_texto);
+  assert.deepEqual(result.total_por_unidad, { pieza: 12, kg: 0.5 });
+  assert.match(result.instrucciones, /Si hay varios productos, no presentes el total como de uno solo/);
 });
 
 test("getTopProducts: excluye canceladas y usa el rango resuelto", async () => {

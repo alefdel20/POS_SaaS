@@ -250,9 +250,13 @@ function formatQuantity(quantity, unit) {
   return `${text} ${unit === "kg" || Number(quantity) === 1 ? unit : `${unit}s`}`;
 }
 
+const KIT_NOTE = "No incluye piezas vendidas dentro de kits o combos.";
+
 // Unidades vendidas de un producto por nombre. Totales por unidad de venta en
 // el backend (nunca se suman piezas con kilos). Las líneas de kit (kit_id, sin
-// product_id) quedan fuera: sale_items no guarda sus componentes.
+// product_id) quedan fuera: sale_items no guarda sus componentes. Resta las
+// devoluciones aprobadas (en la fecha de la venta original); el producto
+// entregado en un cambio (exchange_items) no se cuenta.
 async function getProductSales(args, businessId) {
   const words = String(args.product_name ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return { error: "Falta product_name: pregúntale al usuario qué producto quiere consultar." };
@@ -268,11 +272,18 @@ async function getProductSales(args, businessId) {
 
   const { rows } = await pool.query(
     `SELECT ${nameExpr} AS name,
-            COALESCE(NULLIF(si.unidad_de_venta, ''), 'pieza') AS unit,
-            SUM(si.quantity) AS quantity
+            COALESCE(NULLIF(si.unidad_de_venta, ''), p.unidad_de_venta, 'pieza') AS unit,
+            SUM(si.quantity - COALESCE(ret.returned, 0)) AS quantity
      FROM sale_items si
      JOIN sales s ON s.id = si.sale_id AND s.business_id = si.business_id
      LEFT JOIN products p ON p.id = si.product_id AND p.business_id = si.business_id
+     LEFT JOIN (
+       SELECT ri.sale_item_id, SUM(ri.quantity_returned) AS returned
+       FROM return_items ri
+       JOIN returns r ON r.id = ri.return_id AND r.business_id = ri.business_id
+       WHERE ri.business_id = $1 AND r.status = 'approved'
+       GROUP BY ri.sale_item_id
+     ) ret ON ret.sale_item_id = si.id
      WHERE si.business_id = $1
        AND s.sale_date BETWEEN $2 AND $3
        AND COALESCE(s.status, 'completed') <> 'cancelled'
@@ -289,7 +300,7 @@ async function getProductSales(args, businessId) {
   if (!rows.length) {
     return {
       ...base,
-      resumen_texto: `${period} no hay ventas (sin contar canceladas) de productos cuyo nombre contenga "${searched}". Si en el catálogo tiene otro nombre, pregunta al usuario cómo se llama.`,
+      resumen_texto: `${period} no hay ventas (sin contar canceladas) de productos cuyo nombre contenga "${searched}". Si en el catálogo tiene otro nombre, pregunta al usuario cómo se llama. ${KIT_NOTE}`,
       total_por_unidad: {}
     };
   }
@@ -305,16 +316,22 @@ async function getProductSales(args, businessId) {
   }));
   const omitted = rows.length - detail.length;
   const totalText = Object.entries(totals).map(([unit, qty]) => formatQuantity(qty, unit)).join(" y ");
-  const detailText = detail.map((d) => `${d.producto}: ${formatQuantity(d.cantidad, d.unidad)}`).join("; ");
+  const detailText = detail.map((d) => `${d.producto}: ${formatQuantity(d.cantidad, d.unidad)}`).join("; ") +
+    (omitted > 0 ? `; y ${omitted} producto(s) más incluidos en el total.` : ".");
+  const productCount = new Set(rows.map((row) => row.name)).size;
+  // Varios productos: primero la cifra de cada uno, para que el total no se lea como de uno solo.
+  const summary = productCount > 1
+    ? `"${searched}" coincide con ${productCount} productos distintos. Cifra por producto: ${detailText} ` +
+      `${period} se vendieron ${totalText} en total entre los ${productCount} productos (sin contar canceladas).`
+    : `${period} se vendieron ${totalText} de productos cuyo nombre contiene "${searched}" (sin contar canceladas). Detalle: ${detailText}`;
 
   return {
     ...base,
-    resumen_texto: `${period} se vendieron ${totalText} de productos cuyo nombre contiene "${searched}" (sin contar canceladas). Detalle: ${detailText}` +
-      (omitted > 0 ? `; y ${omitted} producto(s) más incluidos en el total.` : "."),
+    resumen_texto: `${summary} ${KIT_NOTE}`,
     total_por_unidad: totals,
     detalle_por_presentacion: detail,
     productos_no_listados: omitted,
-    instrucciones: "Responde con resumen_texto tal cual. No sumes cantidades de unidades distintas. No incluye piezas vendidas dentro de kits o combos."
+    instrucciones: "Responde con resumen_texto tal cual. No sumes cantidades de unidades distintas. Si hay varios productos, no presentes el total como de uno solo. No incluye piezas vendidas dentro de kits o combos."
   };
 }
 
