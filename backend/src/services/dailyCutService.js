@@ -75,8 +75,8 @@ const CUT_METRICS_CTE_SQL = `
     FROM expenses
     WHERE expenses.business_id = $1
       AND expenses.is_voided = FALSE
-      -- A purchase paid by card/transfer never left the drawer.
-      AND NOT (COALESCE(expenses.movement_type, 'general_expense') = 'inventory_restock' AND COALESCE(expenses.payment_method, 'cash') <> 'cash')
+      -- Only cash leaves the drawer; card/transfer expenses (any movement_type) don't.
+      AND COALESCE(expenses.payment_method, 'cash') = 'cash'
   ),
   cashflow AS (
     SELECT
@@ -84,8 +84,10 @@ const CUT_METRICS_CTE_SQL = `
       sale_rows.sale_user_id,
       sale_rows.cashier_name,
       CASE
+        -- shortcut: sales.initial_payment has no payment method, assumed cash; needs its own column to split.
         WHEN sale_rows.payment_method = 'credit' THEN sale_rows.initial_payment_amount
-        ELSE sale_rows.sale_total
+        WHEN sale_rows.payment_method = 'cash' THEN sale_rows.sale_total
+        ELSE 0
       END AS cash_real_component,
       CASE
         WHEN sale_rows.payment_method = 'cash' THEN sale_rows.sale_total
@@ -112,7 +114,7 @@ const CUT_METRICS_CTE_SQL = `
       payment_rows.cut_date,
       payment_rows.sale_user_id,
       payment_rows.cashier_name,
-      payment_rows.payment_amount AS cash_real_component,
+      CASE WHEN payment_rows.payment_method = 'cash' THEN payment_rows.payment_amount ELSE 0 END AS cash_real_component,
       CASE WHEN payment_rows.payment_method = 'cash' THEN payment_rows.payment_amount ELSE 0 END AS cash_total_component,
       CASE WHEN payment_rows.payment_method = 'card' THEN payment_rows.payment_amount ELSE 0 END AS card_total_component,
       CASE WHEN payment_rows.payment_method = 'transfer' THEN payment_rows.payment_amount ELSE 0 END AS transfer_total_component,
@@ -341,7 +343,7 @@ function mapCutRow(row) {
     ...row,
     cut_date: row.cut_date ? normalizeBusinessDate(row.cut_date, row.cut_date) : row.cut_date,
     total_day: Number(row.total_day || 0),
-    cash_real: row.cash_real != null ? Number(row.cash_real) : Number(row.total_day || 0),
+    cash_real: Number(row.cash_real || 0),
     cash_total: Number(row.cash_total || 0),
     card_total: Number(row.card_total || 0),
     credit_total: Number(row.credit_total || 0),
@@ -388,11 +390,29 @@ async function listDailyCuts(filters = {}, actor) {
   return listRealizedDailyCuts(filters, actor);
 }
 
+// Opening float of every cash session opened on cutDate (CDMX day), open or closed. 0 without sessions.
+async function getOpeningCash(businessId, cutDate) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT COALESCE(SUM(opening_amount), 0) AS opening_cash
+       FROM cash_register_sessions
+       WHERE business_id = $1
+         AND (opened_at AT TIME ZONE 'America/Mexico_City')::date = $2::date`,
+      [businessId, cutDate]
+    );
+    return Number(rows[0]?.opening_cash || 0);
+  } catch (error) {
+    if (isSchemaError(error)) return 0;
+    throw error;
+  }
+}
+
 async function getTodayDailyCut(actor) {
   const today = getLocalIsoDate();
   await recomputeDailyCut(today, actor);
   const rows = await listDailyCuts({ date: today }, actor);
-  return rows[0] || {
+  const openingCash = await getOpeningCash(requireActorBusinessId(actor), today);
+  const cut = rows[0] || {
     cut_date: today,
     total_day: 0,
     cash_real: 0,
@@ -411,6 +431,7 @@ async function getTodayDailyCut(actor) {
     timbres_restantes: 0,
     cashier_names: ""
   };
+  return { ...cut, opening_cash: openingCash };
 }
 
 async function getHourlySales(date, actor) {
@@ -443,7 +464,7 @@ async function listMonthlyCuts(filters = {}, actor) {
        TO_CHAR(DATE_TRUNC('month', cut_date::timestamp), 'YYYY-MM') AS month,
        MIN(cut_date) AS start_date,
        MAX(cut_date) AS end_date,
-       COALESCE(SUM(cash_real_component), 0) AS total_day,
+       COALESCE(SUM(net_sale_component), 0) + COALESCE(SUM(credit_collected_component), 0) AS total_day,
        (COALESCE(SUM(cash_real_component), 0) - COALESCE(SUM(expense_component), 0)) AS cash_real,
        COALESCE(SUM(cash_total_component), 0) AS cash_total,
        COALESCE(SUM(card_total_component), 0) AS card_total,
@@ -473,8 +494,8 @@ async function buildWorkbook(period, filters = {}, actor) {
   const rows = period === "monthly" ? await listMonthlyCuts(filters, actor) : await listDailyCuts(filters, actor);
   worksheet.columns = [
     { header: period === "monthly" ? "Mes" : "Fecha", key: "label", width: 18 },
-    { header: "Ingresos reales", key: "cash_real", width: 18 },
-    { header: "Total", key: "total_day", width: 16 },
+    { header: "Efectivo neto (sin fondo)", key: "cash_real", width: 22 },
+    { header: "Ingresos (todos los métodos)", key: "total_day", width: 24 },
     { header: "Efectivo", key: "cash_total", width: 16 },
     { header: "Tarjeta", key: "card_total", width: 16 },
     { header: "Credito generado", key: "credit_generated", width: 18 },

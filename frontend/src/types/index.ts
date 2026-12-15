@@ -1098,6 +1098,7 @@ export interface DailyCut {
   cut_date: string;
   total_day: number;
   cash_real?: number;
+  opening_cash?: number;
   cash_total: number;
   card_total: number;
   credit_total: number;

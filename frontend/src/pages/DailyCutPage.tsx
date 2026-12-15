@@ -7,6 +7,7 @@ import { currency, dateLabel, shortDate } from "../utils/format";
 import { isCashierRole, isManagementRole } from "../utils/roles";
 import { MEXICO_CITY_TIMEZONE, formatMexicoCityDate, getMexicoCityDateInputValue } from "../utils/timezone";
 import { resolveBusinessVertical } from "../utils/navigation";
+import { computeCashCount } from "../utils/cashCount";
 import { API_BASE_URL } from "../api/config";
 import { AreaChart, Area, BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
 
@@ -357,12 +358,12 @@ export function DailyCutPage() {
     loadHourlySales().catch(() => {});
   }, [token, hasSalesReports]);
 
-  const todayCashReal = Number(today?.cash_real ?? today?.total_day ?? 0);
+  const todayCashReal = Number(today?.cash_real ?? 0);
   const todayCreditGenerated = Number(today?.credit_generated ?? today?.credit_total ?? 0);
   const todayCreditCollected = Number(today?.credit_collected ?? 0);
 
   const shareMessage = today
-    ? `Corte Diario\nFecha: ${shortDate(today.cut_date)}\n\nIngresos reales: ${currency(todayCashReal)}\nCredito generado: ${currency(todayCreditGenerated)}\nCobranza: ${currency(todayCreditCollected)}\nInversión en inventario (hoy): ${currency(today.inventory_restock_total || 0)}\nEfectivo: ${currency(today.cash_total)}\nTarjeta: ${currency(today.card_total)}\nTransferencia: ${currency(today.transfer_total)}\nFacturas: ${today.invoice_count}\n\nGanancia: ${currency(today.gross_profit)}\nTickets: ${today.ticket_count}`
+    ? `Corte Diario\nFecha: ${shortDate(today.cut_date)}\n\nIngresos (todos los métodos): ${currency(today.total_day)}\nEfectivo neto del día: ${currency(todayCashReal)}\nCredito generado: ${currency(todayCreditGenerated)}\nCobranza: ${currency(todayCreditCollected)}\nInversión en inventario (hoy): ${currency(today.inventory_restock_total || 0)}\nEfectivo: ${currency(today.cash_total)}\nTarjeta: ${currency(today.card_total)}\nTransferencia: ${currency(today.transfer_total)}\nFacturas: ${today.invoice_count}\n\nGanancia: ${currency(today.gross_profit)}\nTickets: ${today.ticket_count}`
     : "";
   const encodedShareMessage = encodeURIComponent(shareMessage);
 
@@ -381,8 +382,11 @@ export function DailyCutPage() {
   const profitComparison = today && previousComparableCut ? today.gross_profit - previousComparableCut.gross_profit : null;
 
   const cashCountedTotal = ALL_DENOMINATIONS.reduce((sum, d) => sum + (denominations[String(d)] || 0) * d, 0);
-  const expectedCash = Number(today?.cash_real ?? 0);
-  const cashDifference = cashCountedTotal - expectedCash;
+  const { expected: expectedCash, difference: cashDifference } = computeCashCount(
+    Number(today?.opening_cash ?? 0),
+    Number(today?.cash_real ?? 0),
+    cashCountedTotal
+  );
 
   const filteredManualCuts = useMemo(() => {
     if (cashCutFilter === "cash") return manualCuts.filter((c) => c.cash_counted_total != null);
@@ -650,8 +654,8 @@ export function DailyCutPage() {
         {error ? <p className="error-text">{error}</p> : null}
         <div style={{ overflowX: "hidden", width: "100%" }}>
           <div className="stats-grid" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))", gap: "0.75rem" }}>
-            <div className="stat-card"><span className="stat-label">Total del dia</span><strong className="stat-value">{today ? currency(today.total_day) : "—"}</strong></div>
-            <div className="stat-card"><span className="stat-label">Ingresos reales</span><strong className="stat-value">{today ? currency(todayCashReal) : "—"}</strong></div>
+            <div className="stat-card"><span className="stat-label">Ingresos (todos los métodos)</span><strong className="stat-value">{today ? currency(today.total_day) : "—"}</strong></div>
+            <div className="stat-card"><span className="stat-label">Efectivo neto del día</span><strong className="stat-value">{today ? currency(todayCashReal) : "—"}</strong></div>
             <div className="stat-card"><span className="stat-label">Efectivo</span><strong className="stat-value">{today ? currency(today.cash_total) : "—"}</strong></div>
             <div className="stat-card"><span className="stat-label">Tarjeta</span><strong className="stat-value">{today ? currency(today.card_total) : "—"}</strong></div>
             <div className="stat-card"><span className="stat-label">Transferencia</span><strong className="stat-value">{today ? currency(today.transfer_total) : "—"}</strong></div>
@@ -898,8 +902,8 @@ export function DailyCutPage() {
             <thead>
               <tr>
                 <th>Fecha</th>
-                <th>Total</th>
-                <th>Ingresos reales</th>
+                <th>Ingresos</th>
+                <th>Efectivo neto</th>
                 <th>Efectivo</th>
                 <th>Tarjeta</th>
                 <th>Credito generado</th>
@@ -915,7 +919,7 @@ export function DailyCutPage() {
                 <tr key={`${cut.cut_date}-${cut.month || "day"}`}>
                   <td>{cut.month || shortDate(cut.cut_date)}</td>
                   <td>{currency(cut.total_day)}</td>
-                  <td>{currency(cut.cash_real ?? cut.total_day)}</td>
+                  <td>{currency(cut.cash_real ?? 0)}</td>
                   <td>{currency(cut.cash_total)}</td>
                   <td>{currency(cut.card_total)}</td>
                   <td>{currency(cut.credit_generated ?? cut.credit_total)}</td>
@@ -1071,6 +1075,7 @@ export function DailyCutPage() {
               <div className="stat-card" style={{ minWidth: 180, flex: "1 1 180px" }}>
                 <span className="stat-label">Efectivo esperado (POS)</span>
                 <strong className="stat-value">{currency(expectedCash)}</strong>
+                <span className="muted">Incluye fondo inicial de {currency(Number(today?.opening_cash ?? 0))}</span>
               </div>
               <div className="stat-card" style={{ minWidth: 180, flex: "1 1 180px" }}>
                 <span className="stat-label">Diferencia</span>
