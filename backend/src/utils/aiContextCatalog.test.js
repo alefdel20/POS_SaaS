@@ -140,12 +140,20 @@ test("buildSystemPrompt: ya no dice solo lectura; solo crea recordatorios y no m
   assert.match(prompt, /el sistema todavía NO envía un aviso a esa hora: el usuario lo verá en la sección Recordatorios/);
 });
 
-test("buildSystemPrompt: fecha con dia de la semana, hora actual de Mexico y los proximos 7 dias", () => {
+test("buildSystemPrompt: fecha con dia de la semana, hora actual de Mexico, los 7 dias anteriores y los proximos 7 dias", () => {
   const lines = buildSystemPrompt({ role: "admin" }, {}, FRIDAY_AFTERNOON).split("\n");
   const dateLine = lines.indexOf("Fecha actual (zona horaria Ciudad de México): 2026-10-16 (viernes).");
   assert.ok(dateLine > 0);
-  assert.deepEqual(lines.slice(dateLine + 1, dateLine + 10), [
+  assert.deepEqual(lines.slice(dateLine + 1, dateLine + 18), [
     "Hora actual (zona horaria Ciudad de México, formato 24 h): 16:30.",
+    "7 días anteriores (para resolver \"el viernes pasado\", \"el lunes\", etc.):",
+    "  jueves 2026-10-15 (ayer)",
+    "  miércoles 2026-10-14",
+    "  martes 2026-10-13",
+    "  lunes 2026-10-12",
+    "  domingo 2026-10-11",
+    "  sábado 2026-10-10",
+    "  viernes 2026-10-09",
     "Próximos 7 días:",
     "  sábado 2026-10-17 (mañana)",
     "  domingo 2026-10-18",
@@ -161,4 +169,35 @@ test("buildSystemPrompt: fecha con dia de la semana, hora actual de Mexico y los
   assert.ok(december.includes("Fecha actual (zona horaria Ciudad de México): 2026-12-30 (miércoles)."));
   assert.ok(december.includes("  jueves 2026-12-31 (mañana)"));
   assert.ok(december.includes("  miércoles 2027-01-06"));
+});
+
+// Fake expenses table: the mock applies the voided filter only if the SQL asks for it.
+test("getBusinessContext: un gasto anulado no suma en Gastos del mes y uno activo si", async () => {
+  const expenses = [
+    { category: "Reabastecimiento de inventario", amount: 500, is_voided: true },
+    { category: "Reabastecimiento de inventario", amount: 120, is_voided: false },
+    { category: "Renta", amount: 300, is_voided: false }
+  ];
+  let expenseSql = null;
+  pool.query = async (sql) => {
+    if (/FROM expenses/.test(sql)) {
+      expenseSql = sql;
+      const rows = /is_voided = FALSE/.test(sql) ? expenses.filter((e) => !e.is_voided) : expenses;
+      const totals = new Map();
+      for (const e of rows) totals.set(e.category, (totals.get(e.category) || 0) + e.amount);
+      return { rows: [...totals].map(([category, total]) => ({ category, total: String(total) })) };
+    }
+    if (/AS current_stock_total_value/.test(sql)) return { rows: [CATALOG_ROW] };
+    return { rows: [{ count: 0, revenue: 0 }] };
+  };
+
+  const context = await getBusinessContext(7, null);
+
+  assert.ok(expenseSql, "no se capturo la consulta de gastos");
+  assert.deepEqual(context.monthlyExpenses, [
+    { category: "Reabastecimiento de inventario", total: 120 },
+    { category: "Renta", total: 300 }
+  ]);
+  const prompt = buildSystemPrompt({ role: "admin" }, context, FRIDAY_AFTERNOON);
+  assert.match(prompt, /Gastos del mes por categoría: Reabastecimiento de inventario \$120\.00, Renta \$300\.00\./);
 });
