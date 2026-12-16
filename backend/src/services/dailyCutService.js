@@ -390,14 +390,20 @@ async function listDailyCuts(filters = {}, actor) {
   return listRealizedDailyCuts(filters, actor);
 }
 
-// Opening float of every cash session opened on cutDate (CDMX day), open or closed. 0 without sessions.
+// Opening float of cutDate (CDMX day): the first session opened that day per branch
+// (NULL branch is its own group), summed across branches. Reopening the register the
+// same day reuses the same money, so later sessions are ignored. 0 without sessions.
 async function getOpeningCash(businessId, cutDate) {
   try {
     const { rows } = await pool.query(
       `SELECT COALESCE(SUM(opening_amount), 0) AS opening_cash
-       FROM cash_register_sessions
-       WHERE business_id = $1
-         AND (opened_at AT TIME ZONE 'America/Mexico_City')::date = $2::date`,
+       FROM (
+         SELECT DISTINCT ON (branch_id) opening_amount
+         FROM cash_register_sessions
+         WHERE business_id = $1
+           AND (opened_at AT TIME ZONE 'America/Mexico_City')::date = $2::date
+         ORDER BY branch_id, opened_at ASC, id ASC
+       ) first_sessions`,
       [businessId, cutDate]
     );
     return Number(rows[0]?.opening_cash || 0);
