@@ -9,6 +9,8 @@ import { connectQz, isQzConnected, printTicketViaQz } from "../utils/qzTray";
 import { getPaymentMethodLabel, getSaleTypeLabel, translateErrorMessage } from "../utils/uiLabels";
 import { canApplyDiscount, hasAnyRole, isCashierRole, isManagementRole, ROLE_ADMIN, ROLE_MANAGER, ROLE_SUPERUSER } from "../utils/roles";
 import SaleReturnModal from "../components/SaleReturnModal";
+import { RegisteredSaleNotice, SaleConflictNotice } from "../components/SaleRetryNotices";
+import { createSaleKey, getSaleConflict, getSaleErrorMessage, type RegisteredSale } from "../utils/saleRetry";
 import { resolveProductImageUrl } from "../utils/assets";
 import { canUseCreditCollections, canUseExpiryDate, getDefaultUnitForPosType } from "../utils/pos";
 import { getCatalogScopeFromPath, getCatalogScopeLabel, getCatalogTypeFromScope } from "../utils/navigation";
@@ -254,6 +256,9 @@ export function SalesPage() {
   const [showQuickAddModal, setShowQuickAddModal] = useState(false);
   const [showCheckoutModal, setShowCheckoutModal] = useState(false);
   const [confirmSaleLoading, setConfirmSaleLoading] = useState(false);
+  const [checkoutError, setCheckoutError] = useState("");
+  const [saleConflict, setSaleConflict] = useState<RegisteredSale | null>(null);
+  const [registeredSale, setRegisteredSale] = useState<RegisteredSale | null>(null);
   const [cfdiStampError, setCfdiStampError] = useState<string | null>(null);
   const [invoiceClients, setInvoiceClients] = useState<Array<{ id: number; name: string; phone: string | null; email: string | null; tax_id: string | null }>>([]);
   const [invoiceClientMode, setInvoiceClientMode] = useState<"select" | "manual">("manual");
@@ -274,6 +279,20 @@ export function SalesPage() {
   const [checkoutRequestId, setCheckoutRequestId] = useState<number | null>(Number(searchParams.get("checkout_request_id") || 0) || null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const debtorSuggestionRequestRef = useRef(0);
+  const saleKeyRef = useRef("");
+  const checkoutAlertRef = useRef<HTMLDivElement | null>(null);
+
+  // Carrito vacio = otro cobro. Conservar la llave le devolveria la venta anterior al siguiente cliente.
+  useEffect(() => {
+    if (cart.length > 0) return;
+    saleKeyRef.current = "";
+    setCheckoutError("");
+    setSaleConflict(null);
+  }, [cart.length]);
+
+  useEffect(() => {
+    if (checkoutError || saleConflict) checkoutAlertRef.current?.scrollIntoView({ block: "nearest" });
+  }, [checkoutError, saleConflict]);
 
   function getDebtorSelectionLabel(suggestion: DebtorSuggestion) {
     return suggestion.selection_label || (suggestion.customer_phone ? `${suggestion.customer_name} · ${suggestion.customer_phone}` : suggestion.customer_name);
@@ -1115,39 +1134,46 @@ export function SalesPage() {
     }
   }
 
-  async function confirmSale() {
-    if (!token || cart.length === 0) return;
+  // true solo si la venta quedo guardada: el modal se queda abierto en cualquier otro caso.
+  async function confirmSale(): Promise<boolean> {
+    if (!token || cart.length === 0) return false;
+    setSaleConflict(null);
     const matchedDebtorSuggestion = paymentMethod === "credit" ? findMatchingDebtorSuggestion(customerNameInput) : null;
     const resolvedCustomerName = paymentMethod === "credit"
       ? (matchedDebtorSuggestion?.customer_name || customerNameInput.trim())
       : customerName;
     if (paymentMethod === "cash" && cashReceived.trim() === "") {
-      setError("Debes capturar el dinero recibido");
-      return;
+      setCheckoutError("Debes capturar el dinero recibido");
+      return false;
     }
     if (paymentMethod === "cash" && cashReceivedAmount <= 0) {
-      setError("El dinero recibido debe ser mayor a cero");
-      return;
+      setCheckoutError("El dinero recibido debe ser mayor a cero");
+      return false;
     }
     if (paymentMethod === "cash" && cashReceivedAmount < total) {
-      setError("El dinero recibido no cubre el total");
-      return;
+      setCheckoutError("El dinero recibido no cubre el total");
+      return false;
     }
     if (saleType === "invoice" && !canUseInvoice) {
-      setError("Faltan datos fiscales en el perfil del negocio");
-      return;
+      setCheckoutError("Faltan datos fiscales en el perfil del negocio");
+      return false;
     }
     if (paymentMethod === "credit" && !resolvedCustomerName) {
-      setError("Debes capturar el nombre del comprador");
-      return;
+      setCheckoutError("Debes capturar el nombre del comprador");
+      return false;
     }
 
+    let saved = false;
     try {
       setError("");
-      const response = await apiRequest<{ sale: Sale; warnings: string[]; receipt: SaleReceipt }>("/sales", {
+      setCheckoutError("");
+      // La llave se conserva entre reintentos: el servidor devuelve la misma venta en vez de crear otra.
+      saleKeyRef.current ||= createSaleKey();
+      const response = await apiRequest<{ sale: Sale; warnings: string[]; receipt: SaleReceipt; replayed?: boolean }>("/sales", {
         method: "POST",
         token,
         body: JSON.stringify({
+          idempotency_key: saleKeyRef.current,
           prescription_id: prescriptionSeedId || undefined,
           payment_method: paymentMethod,
           cash_received: paymentMethod === "cash" ? cashReceivedAmount : undefined,
@@ -1197,6 +1223,9 @@ export function SalesPage() {
         })
       });
 
+      saved = true;
+      saleKeyRef.current = "";
+      if (response.replayed) setRegisteredSale(response.sale);
       setWarnings(response.warnings);
       setLastReceipt(response.receipt);
       setLastSaleItems(cart);
@@ -1262,9 +1291,25 @@ export function SalesPage() {
       await loadRecentSales();
       await loadProfile();
       loadRecentUserProducts().catch(() => undefined);
-      window.setTimeout(() => searchInputRef.current?.focus(), 0);
+      if (!response.replayed) window.setTimeout(() => searchInputRef.current?.focus(), 0);
     } catch (saleError) {
-      setError(saleError instanceof Error ? saleError.message : "No fue posible confirmar la venta");
+      if (saved) {
+        setError(saleError instanceof Error ? saleError.message : "No fue posible confirmar la venta");
+      } else {
+        const conflict = getSaleConflict(saleError);
+        setSaleConflict(conflict);
+        if (!conflict) setCheckoutError(getSaleErrorMessage(saleError, "No fue posible confirmar la venta"));
+      }
+    }
+    return saved;
+  }
+
+  async function submitCheckout() {
+    setConfirmSaleLoading(true);
+    try {
+      if (await confirmSale()) setShowCheckoutModal(false);
+    } finally {
+      setConfirmSaleLoading(false);
     }
   }
 
@@ -1392,6 +1437,7 @@ export function SalesPage() {
           </div>
         </div>
         {error ? <p className="error-text">{error}</p> : null}
+        {checkoutError && !showCheckoutModal ? <p className="error-text">{checkoutError}</p> : null}
         {scannerFeedback ? <p className="muted">{scannerFeedback}</p> : null}
         <div className="sales-catalog-tabs">
           <button
@@ -2029,6 +2075,16 @@ export function SalesPage() {
         </div>
       ) : null}
 
+      {registeredSale ? (
+        <RegisteredSaleNotice
+          onClose={() => {
+            setRegisteredSale(null);
+            window.setTimeout(() => searchInputRef.current?.focus(), 0);
+          }}
+          sale={registeredSale}
+        />
+      ) : null}
+
       {showCheckoutModal && cart.length > 0 ? (
         <div className="modal-backdrop" role="presentation">
           <div className="modal-card" style={{ maxWidth: "520px", width: "95vw" }}>
@@ -2060,13 +2116,7 @@ export function SalesPage() {
                     onKeyDown={async (event) => {
                       if (event.key !== "Enter") return;
                       if (confirmSaleLoading || !hasValidCashReceived) return;
-                      setConfirmSaleLoading(true);
-                      try {
-                        await confirmSale();
-                        setShowCheckoutModal(false);
-                      } finally {
-                        setConfirmSaleLoading(false);
-                      }
+                      await submitCheckout();
                     }}
                   />
                 </label>
@@ -2282,20 +2332,26 @@ export function SalesPage() {
               </div>
             ) : null}
 
+            <div ref={checkoutAlertRef} role="alert">
+              {checkoutError ? <p className="error-text">{checkoutError}</p> : null}
+              {saleConflict ? (
+                <SaleConflictNotice
+                  disabled={confirmSaleLoading || !hasValidCashReceived}
+                  onChargeAsNew={() => {
+                    saleKeyRef.current = "";
+                    submitCheckout();
+                  }}
+                  sale={saleConflict}
+                />
+              ) : null}
+            </div>
+
             <div className="inline-actions modal-actions-end">
               <button className="button ghost" onClick={() => setShowCheckoutModal(false)} type="button">Cancelar</button>
               <button
                 className="button"
                 disabled={confirmSaleLoading || !hasValidCashReceived || (saleType === "invoice" && !canUseInvoice)}
-                onClick={async () => {
-                  setConfirmSaleLoading(true);
-                  try {
-                    await confirmSale();
-                    setShowCheckoutModal(false);
-                  } finally {
-                    setConfirmSaleLoading(false);
-                  }
-                }}
+                onClick={submitCheckout}
                 type="button"
               >
                 {confirmSaleLoading ? "Procesando..." : "Finalizar venta"}

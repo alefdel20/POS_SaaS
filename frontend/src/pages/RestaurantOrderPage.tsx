@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { apiRequest } from "../api/client";
 import { useAuth } from "../context/AuthContext";
@@ -10,9 +10,13 @@ import type {
   RestaurantOrder,
   RestaurantOrderItem,
   RestaurantOrderItemModifier,
+  RestaurantPayment,
 } from "../types/restaurant";
 import { useCfdiAddon } from "../hooks/useCfdiAddon";
 import NumericKeypad from "../components/NumericKeypad";
+import { PaymentConflictNotice, RegisteredPaymentNotice } from "../components/SaleRetryNotices";
+import { createSaleKey, getPaymentConflict, getSaleErrorMessage } from "../utils/saleRetry";
+import { getPaymentMethodLabel } from "../utils/uiLabels";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -47,8 +51,21 @@ interface QuickAdd {
 
 type SplitMode = "equal" | "byItem";
 
+type PaymentResult = { replayed?: boolean; payment?: RestaurantPayment };
+type PaymentIssue = { message: string; conflict: RestaurantPayment | null };
+
+function getPaymentIssue(error: unknown, fallback: string): PaymentIssue {
+  const conflict = getPaymentConflict(error);
+  return {
+    conflict,
+    message: conflict ? "" : getSaleErrorMessage(error, fallback, "No pudimos confirmar si el pago se guardó. Vuelve a cobrar: no se duplicará.")
+  };
+}
+
 interface SplitPart {
   id: number;
+  // Una por persona: reintentar no duplica su pago y dos personas con el mismo monto son dos pagos.
+  key: string;
   method: "cash" | "card" | "transfer";
   amount: number;
   itemIds: number[];
@@ -85,7 +102,9 @@ export function RestaurantOrderPage() {
   const [payMethod, setPayMethod] = useState<"cash" | "card" | "transfer">("cash");
   const [payTip, setPayTip] = useState<number>(0);
   const [payLoading, setPayLoading] = useState(false);
-  const [payError, setPayError] = useState("");
+  const [payIssue, setPayIssue] = useState<PaymentIssue | null>(null);
+  const payKeyRef = useRef("");
+  const [registeredPayment, setRegisteredPayment] = useState<{ label: string; payment: RestaurantPayment; remaining: number } | null>(null);
   const [cashReceived, setCashReceived] = useState("");
   const [showNumpad, setShowNumpad] = useState(false);
   const [tipMode, setTipMode] = useState<"percent" | "fixed">("percent");
@@ -96,7 +115,7 @@ export function RestaurantOrderPage() {
   const [splitParts, setSplitParts] = useState<SplitPart[]>([]);
   const [splitDiners, setSplitDiners] = useState(2);
   const [splitLoading, setSplitLoading] = useState(false);
-  const [splitError, setSplitError] = useState("");
+  const [splitIssue, setSplitIssue] = useState<(PaymentIssue & { partId: number }) | null>(null);
   const [splitStep, setSplitStep] = useState<"config" | "pay">("config");
   const [splitNumpadOpen, setSplitNumpadOpen] = useState<number | null>(null);
   const { cfdiAddonActive } = useCfdiAddon();
@@ -112,14 +131,16 @@ export function RestaurantOrderPage() {
   const [invoiceClientMode, setInvoiceClientMode] = useState<"select" | "manual">("manual");
 
   // ── Fetch order ──
-  const loadOrder = useCallback(async () => {
-    if (!token || !orderId) return;
+  const loadOrder = useCallback(async (): Promise<RestaurantOrder | null> => {
+    if (!token || !orderId) return null;
     try {
       const data = await apiRequest<RestaurantOrder>(`/restaurant/orders/${orderId}`, { token });
       setOrder(data);
       setError("");
+      return data;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error al cargar la comanda");
+      return null;
     } finally {
       setLoading(false);
     }
@@ -286,26 +307,57 @@ export function RestaurantOrderPage() {
     }
   }
 
+  // Siempre con la cuenta recien consultada: un pago pudo guardarse aunque aqui se viera un error.
+  async function openCharge(mode: "split" | "pay") {
+    if (orderTotal === 0) return;
+    setActionLoading(true);
+    const fresh = await loadOrder();
+    setActionLoading(false);
+    if (!fresh) return;
+    if (fresh.status === "paid") {
+      setError("Esta cuenta ya quedó pagada.");
+      return;
+    }
+    if (mode === "split") {
+      setSplitIssue(null);
+      setSplitStep("config");
+      setShowSplitModal(true);
+    } else {
+      setPayIssue(null);
+      setCashReceived(""); setPayTip(0); setTipPercent(0); setTipMode("percent"); setTipInputValue(""); setShowNumpad(false);
+      setShowPayModal(true);
+    }
+  }
+
+  function closePayModal() {
+    setShowPayModal(false);
+    setPayIssue(null);
+    setTipInputValue("");
+    setInvoiceClientMode("manual");
+  }
+
   async function handleCloseOrder() {
     if (!token || !orderId) return;
     if (grandTotal <= 0) {
-      setPayError("No se puede cobrar $0.00. Agrega productos o cancela la orden.");
+      setPayIssue({ message: "No se puede cobrar $0.00. Agrega productos o cancela la orden.", conflict: null });
       return;
     }
     if (payMethod === "cash" && (!cashReceived || Number(cashReceived) <= 0)) {
-      setPayError("Ingresa el dinero recibido antes de cobrar.");
+      setPayIssue({ message: "Ingresa el dinero recibido antes de cobrar.", conflict: null });
       return;
     }
     setPayLoading(true);
-    setPayError("");
+    setPayIssue(null);
     try {
-      const response = await apiRequest<{ sale_id?: number }>(`/restaurant/orders/${orderId}/close`, {
+      payKeyRef.current ||= createSaleKey();
+      const response = await apiRequest<{ sale_id?: number } & PaymentResult>(`/restaurant/orders/${orderId}/close`, {
         method: "POST",
         token,
         body: JSON.stringify({
+          idempotency_key: payKeyRef.current,
           payments: [{
             payment_method: payMethod,
-            amount: orderTotal,
+            amount: balance,
             ...(tipAmount > 0 ? { tip_amount: tipAmount } : {})
           }]
         })
@@ -339,21 +391,28 @@ export function RestaurantOrderPage() {
           // Timbrado no bloquea el cobro
         }
       }
-      navigate("/restaurant/map");
+      if (response.replayed && response.payment) {
+        setRegisteredPayment({ label: "Cobro completo", payment: response.payment, remaining: 0 });
+      } else {
+        navigate("/restaurant/map");
+      }
     } catch (err) {
-      setPayError(err instanceof Error ? err.message : "Error al cobrar");
+      setPayIssue(getPaymentIssue(err, "Error al cobrar"));
       setPayLoading(false);
     }
   }
 
   function initSplitParts() {
     if (splitMode === "equal") {
-      const amountPerPerson = grandTotal / splitDiners;
+      const cents = Math.round(balance * 100);
+      const share = Math.floor(cents / splitDiners);
       setSplitParts(
         Array.from({ length: splitDiners }, (_, i) => ({
           id: i + 1,
+          key: createSaleKey(),
           method: "cash" as const,
-          amount: parseFloat(amountPerPerson.toFixed(2)),
+          // La ultima persona paga los centavos que no se pueden repartir.
+          amount: (i === splitDiners - 1 ? cents - share * i : share) / 100,
           itemIds: [],
           paid: false,
           cashReceived: "",
@@ -364,8 +423,8 @@ export function RestaurantOrderPage() {
       );
     } else {
       setSplitParts([
-        { id: 1, method: "cash", amount: 0, itemIds: [], paid: false, cashReceived: "", tipMode: "percent", tipInput: "", tipAmount: 0 },
-        { id: 2, method: "cash", amount: 0, itemIds: [], paid: false, cashReceived: "", tipMode: "percent", tipInput: "", tipAmount: 0 },
+        { id: 1, key: createSaleKey(), method: "cash", amount: 0, itemIds: [], paid: false, cashReceived: "", tipMode: "percent", tipInput: "", tipAmount: 0 },
+        { id: 2, key: createSaleKey(), method: "cash", amount: 0, itemIds: [], paid: false, cashReceived: "", tipMode: "percent", tipInput: "", tipAmount: 0 },
       ]);
     }
     setSplitStep("pay");
@@ -405,14 +464,14 @@ export function RestaurantOrderPage() {
 
     const partTotal = calcPartTotal(part);
     if (part.method === "cash" && (!part.cashReceived || Number(part.cashReceived) < partTotal)) {
-      setSplitError(`Persona ${partId}: ingresa el efectivo recibido (mínimo $${partTotal.toFixed(2)})`);
+      setSplitIssue({ partId, message: `Persona ${partId}: ingresa el efectivo recibido (mínimo $${partTotal.toFixed(2)})`, conflict: null });
       return;
     }
 
     setSplitLoading(true);
-    setSplitError("");
+    setSplitIssue(null);
     try {
-      const result = await apiRequest<{
+      const result = await apiRequest<PaymentResult & {
         success: boolean;
         paid: number;
         remaining: number;
@@ -421,6 +480,7 @@ export function RestaurantOrderPage() {
         method: "POST",
         token,
         body: JSON.stringify({
+          idempotency_key: part.key,
           amount: part.amount,
           method: part.method,
           item_ids: part.itemIds,
@@ -432,23 +492,44 @@ export function RestaurantOrderPage() {
         prev.map((p) => (p.id === partId ? { ...p, paid: true } : p))
       );
 
-      if (result.order_closed) {
+      if (result.replayed && result.payment) {
+        setRegisteredPayment({ label: `Persona ${partId}`, payment: result.payment, remaining: result.order_closed ? 0 : result.remaining });
+      } else if (result.order_closed) {
         navigate("/restaurant/map");
       }
     } catch (err) {
-      setSplitError(err instanceof Error ? err.message : "Error al registrar el pago");
+      setSplitIssue({ partId, ...getPaymentIssue(err, "Error al registrar el pago") });
     } finally {
       setSplitLoading(false);
     }
   }
 
+  // El pago guardado manda: se vuelve a consultar la cuenta y se divide lo que falta.
+  async function acceptRegisteredPayment() {
+    const pendingPeople = splitParts.filter((part) => !part.paid).length - 1;
+    setSplitLoading(true);
+    const fresh = await loadOrder();
+    setSplitLoading(false);
+    if (!fresh) {
+      setSplitIssue((prev) => prev && { ...prev, message: "No pudimos consultar la cuenta. Intenta otra vez." });
+    } else if (fresh.status === "paid") {
+      navigate("/restaurant/map");
+    } else {
+      setSplitParts([]);
+      setSplitIssue(null);
+      setSplitDiners(Math.max(1, pendingPeople));
+      setSplitStep("config");
+    }
+  }
+
   function closeSplitModal() {
+    loadOrder();
     setShowSplitModal(false);
     setSplitStep("config");
     setSplitParts([]);
     setSplitDiners(2);
     setSplitMode("equal");
-    setSplitError("");
+    setSplitIssue(null);
     setSplitNumpadOpen(null);
   }
 
@@ -466,10 +547,31 @@ export function RestaurantOrderPage() {
     .filter((i: RestaurantOrderItem) => i.status !== "cancelled")
     .reduce((sum: number, i: RestaurantOrderItem) => sum + i.product_price * i.quantity, 0);
 
+  const payments = order?.payments ?? [];
+  const paidAmount = payments.reduce((sum, payment) => sum + Number(payment.amount), 0);
+  const balance = Math.max(Math.round((orderTotal - paidAmount) * 100) / 100, 0);
+  const minDiners = payments.length ? 1 : 2;
+
   const tipAmount = tipMode === "percent"
-    ? Math.round(orderTotal * tipPercent) / 100
+    ? Math.round(balance * tipPercent) / 100
     : payTip;
-  const grandTotal = orderTotal + tipAmount;
+  const grandTotal = balance + tipAmount;
+
+  const registeredPayments = payments.length ? (
+    <div className="total-box mt-md">
+      <span>Pagos ya registrados</span>
+      {payments.map((payment) => (
+        <div className="flex-between" key={payment.id}>
+          <span className="muted">{getPaymentMethodLabel(payment.payment_method)} · {payment.paid_at} h</span>
+          <span>{formatCurrency(Number(payment.amount))}</span>
+        </div>
+      ))}
+      <div className="flex-between">
+        <strong>Saldo pendiente</strong>
+        <strong>{formatCurrency(balance)}</strong>
+      </div>
+    </div>
+  ) : null;
 
   // ── Render guards ──
 
@@ -534,25 +636,16 @@ export function RestaurantOrderPage() {
               <button
                 className="button btn-surface"
                 type="button"
-                disabled={orderTotal === 0}
-                onClick={() => {
-                  if (orderTotal === 0) return;
-                  setSplitError("");
-                  setSplitStep("config");
-                  setShowSplitModal(true);
-                }}
+                disabled={orderTotal === 0 || actionLoading}
+                onClick={() => openCharge("split")}
               >
                 Dividir cuenta
               </button>
               <button
                 className={orderTotal === 0 ? "button btn-muted" : "button btn-pay"}
                 type="button"
-                disabled={orderTotal === 0}
-                onClick={() => {
-                  if (orderTotal === 0) return;
-                  setCashReceived(""); setPayTip(0); setTipPercent(0); setTipMode("percent"); setTipInputValue(""); setShowNumpad(false);
-                  setShowPayModal(true);
-                }}
+                disabled={orderTotal === 0 || actionLoading}
+                onClick={() => openCharge("pay")}
               >
                 Cobrar
               </button>
@@ -728,6 +821,7 @@ export function RestaurantOrderPage() {
             <span className="muted">Total</span>
             <span className="total-price">{formatCurrency(orderTotal)}</span>
           </div>
+          {order.status === "bill_requested" ? registeredPayments : null}
         </div>
       </div>
 
@@ -916,13 +1010,12 @@ export function RestaurantOrderPage() {
               <button
                 className="button ghost btn-close"
                 type="button"
+                disabled={splitLoading}
                 onClick={closeSplitModal}
               >✕</button>
             </div>
 
-            {splitError && (
-              <p className="error-text mt-md">{splitError}</p>
-            )}
+            {registeredPayments}
 
             {splitStep === "config" && (
               <div className="grid-stack gap-2xl">
@@ -957,7 +1050,7 @@ export function RestaurantOrderPage() {
                       <button
                         type="button"
                         className="button ghost btn-qty"
-                        onClick={() => setSplitDiners((n) => Math.max(2, n - 1))}
+                        onClick={() => setSplitDiners((n) => Math.max(minDiners, n - 1))}
                       >−</button>
                       <span className="quantity-display">
                         {splitDiners}
@@ -969,14 +1062,15 @@ export function RestaurantOrderPage() {
                       >+</button>
                     </div>
                     <p className="muted text-sm" style={{ marginTop: "0.4rem" }}>
-                      ${(grandTotal / splitDiners).toFixed(2)} por persona
+                      ${(Math.floor(Math.round(balance * 100) / splitDiners) / 100).toFixed(2)} por persona
+                      {Math.round(balance * 100) % splitDiners ? " (la última paga los centavos restantes)" : ""}
                     </p>
                   </div>
                 )}
 
                 <div className="total-box total-box--row">
                   <span className="muted">Total a dividir</span>
-                  <span className="text-bold">{formatCurrency(grandTotal)}</span>
+                  <span className="text-bold">{formatCurrency(balance)}</span>
                 </div>
 
                 <div className="inline-actions inline-actions--end">
@@ -1197,6 +1291,13 @@ export function RestaurantOrderPage() {
                           </div>
                         )}
 
+                        {splitIssue?.partId === part.id ? (
+                          <div role="alert">
+                            {splitIssue.message ? <p className="error-text">{splitIssue.message}</p> : null}
+                            {splitIssue.conflict ? <PaymentConflictNotice disabled={splitLoading} onUse={acceptRegisteredPayment} payment={splitIssue.conflict} /> : null}
+                          </div>
+                        ) : null}
+
                         <button
                           type="button"
                           className="button btn-pay"
@@ -1210,7 +1311,7 @@ export function RestaurantOrderPage() {
                   </div>
                 ))}
 
-                <button className="button ghost" type="button" onClick={closeSplitModal} style={{ marginTop: "0.25rem" }}>
+                <button className="button ghost" type="button" disabled={splitLoading} onClick={closeSplitModal} style={{ marginTop: "0.25rem" }}>
 
                   Cancelar
                 </button>
@@ -1230,7 +1331,7 @@ export function RestaurantOrderPage() {
               <button
                 className="button ghost btn-close"
                 type="button"
-                onClick={() => { setShowPayModal(false); setPayError(""); setTipInputValue(""); setInvoiceClientMode("manual"); }}
+                onClick={closePayModal}
                 aria-label="Cerrar"
               >✕</button>
             </div>
@@ -1239,7 +1340,7 @@ export function RestaurantOrderPage() {
               {order.table_name ?? `Mesa ${order.table_id}`} · Comanda #{order.order_number}
             </p>
 
-            {payError && <p className="error-text mt-sm">{payError}</p>}
+            {registeredPayments}
 
             <div className="grid-form mt-lg">
               <label>
@@ -1453,7 +1554,7 @@ export function RestaurantOrderPage() {
               {tipAmount > 0 && (
                 <div className="flex-between">
                   <span className="muted modal-subtitle">Subtotal</span>
-                  <span style={{ fontSize: "0.95rem" }}>{formatCurrency(orderTotal)}</span>
+                  <span style={{ fontSize: "0.95rem" }}>{formatCurrency(balance)}</span>
                 </div>
               )}
               {tipAmount > 0 && (
@@ -1478,6 +1579,13 @@ export function RestaurantOrderPage() {
               )}
             </div>
 
+            {payIssue ? (
+              <div className="mt-sm" role="alert">
+                {payIssue.message ? <p className="error-text">{payIssue.message}</p> : null}
+                {payIssue.conflict ? <PaymentConflictNotice disabled={payLoading} onUse={() => navigate("/restaurant/map")} payment={payIssue.conflict} /> : null}
+              </div>
+            ) : null}
+
             <div className="inline-actions inline-actions--end mt-xl">
               <button
                 className="button btn-pay"
@@ -1490,7 +1598,7 @@ export function RestaurantOrderPage() {
               <button
                 className="button ghost"
                 type="button"
-                onClick={() => { setShowPayModal(false); setPayError(""); setTipInputValue(""); setInvoiceClientMode("manual"); }}
+                onClick={closePayModal}
               >
                 Cancelar
               </button>
@@ -1499,6 +1607,18 @@ export function RestaurantOrderPage() {
           </div>
         </div>
       )}
+
+      {registeredPayment ? (
+        <RegisteredPaymentNotice
+          label={registeredPayment.label}
+          onClose={() => {
+            if (registeredPayment.remaining === 0) navigate("/restaurant/map");
+            else setRegisteredPayment(null);
+          }}
+          payment={registeredPayment.payment}
+          remaining={registeredPayment.remaining}
+        />
+      ) : null}
     </div>
   );
 }

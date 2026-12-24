@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { apiRequest } from "../api/client";
+import { RegisteredSaleNotice, SaleConflictNotice } from "../components/SaleRetryNotices";
 import { useAuth } from "../context/AuthContext";
 import type { ClinicalConsultation, MedicalPrescription, MedicalPrescriptionItem, Product, Sale, SaleReceipt } from "../types";
 import { currency } from "../utils/format";
 import { getPaymentMethodLabel } from "../utils/uiLabels";
 import { canUseCreditCollections } from "../utils/pos";
+import { createSaleKey, getSaleConflict, getSaleErrorMessage, type RegisteredSale } from "../utils/saleRetry";
 
 const CONSULTATION_PRODUCT_SKU = "SERV-CONSULTA";
 const RETURN_PATH = "/health/consultations/recetas";
@@ -41,6 +43,14 @@ export function PrescriptionCheckoutPage() {
   const [initError, setInitError] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [saleConflict, setSaleConflict] = useState<RegisteredSale | null>(null);
+  const [registeredSale, setRegisteredSale] = useState<RegisteredSale | null>(null);
+  const saleKeyRef = useRef("");
+  const errorRef = useRef<HTMLParagraphElement | null>(null);
+
+  useEffect(() => {
+    if (error) errorRef.current?.scrollIntoView({ block: "nearest" });
+  }, [error]);
 
   const [detail, setDetail] = useState<ClinicalConsultation | null>(null);
   const [prescription, setPrescription] = useState<MedicalPrescription | null>(null);
@@ -158,6 +168,7 @@ export function PrescriptionCheckoutPage() {
 
   function resetFeedback() {
     setError("");
+    setSaleConflict(null);
   }
 
   function goBack(status?: "paid" | "sent") {
@@ -207,10 +218,13 @@ export function PrescriptionCheckoutPage() {
 
     try {
       setSubmitting(true);
-      await apiRequest<{ sale: Sale; warnings: string[]; receipt: SaleReceipt }>("/sales", {
+      // La llave se conserva entre reintentos: el servidor devuelve la misma venta en vez de crear otra.
+      saleKeyRef.current ||= createSaleKey();
+      const response = await apiRequest<{ sale: Sale; warnings: string[]; receipt: SaleReceipt; replayed?: boolean }>("/sales", {
         method: "POST",
         token,
         body: JSON.stringify({
+          idempotency_key: saleKeyRef.current,
           prescription_id: prescriptionId || undefined,
           payment_method: paymentMethod,
           cash_received: paymentMethod === "cash" ? cashReceivedAmount : undefined,
@@ -220,9 +234,12 @@ export function PrescriptionCheckoutPage() {
           items
         })
       });
-      goBack("paid");
+      if (response.replayed) setRegisteredSale(response.sale);
+      else goBack("paid");
     } catch (submitError) {
-      setError(submitError instanceof Error ? submitError.message : "No fue posible cobrar la venta");
+      const conflict = getSaleConflict(submitError);
+      setSaleConflict(conflict);
+      if (!conflict) setError(getSaleErrorMessage(submitError, "No fue posible cobrar la venta"));
     } finally {
       setSubmitting(false);
     }
@@ -297,7 +314,7 @@ export function PrescriptionCheckoutPage() {
           </div>
         </div>
 
-        {error ? <p className="error-text">{error}</p> : null}
+        {error ? <p className="error-text" ref={errorRef} role="alert">{error}</p> : null}
         {freeMedicationWarning ? <p className="error-text">{freeMedicationWarning}</p> : null}
         {consultationProductError ? <p className="error-text">{consultationProductError}</p> : null}
 
@@ -402,6 +419,19 @@ export function PrescriptionCheckoutPage() {
               </>
             ) : null}
 
+            {saleConflict ? (
+              <div role="alert">
+                <SaleConflictNotice
+                  disabled={submitting}
+                  onChargeAsNew={() => {
+                    saleKeyRef.current = "";
+                    handleChargeDirect();
+                  }}
+                  sale={saleConflict}
+                />
+              </div>
+            ) : null}
+
             <div className="inline-actions">
               <button
                 className="button"
@@ -428,6 +458,7 @@ export function PrescriptionCheckoutPage() {
           </div>
         )}
       </div>
+      {registeredSale ? <RegisteredSaleNotice onClose={() => goBack("paid")} sale={registeredSale} /> : null}
     </section>
   );
 }

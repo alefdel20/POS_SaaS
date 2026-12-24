@@ -46,6 +46,13 @@ export interface RestaurantOrderItem {
   modifiers?: RestaurantOrderItemModifier[];
 }
 
+export interface RestaurantPayment {
+  id: number;
+  payment_method: "cash" | "card" | "transfer";
+  amount: number;
+  paid_at: string;
+}
+
 export interface RestaurantOrder {
   id: number;
   business_id: number;
@@ -61,7 +68,7 @@ export interface RestaurantOrder {
   table_name?: string | null;
   zone_name?: string | null;
   items?: RestaurantOrderItem[];
-  payments?: unknown[];
+  payments?: RestaurantPayment[];
 }
 
 export interface RestaurantTable {

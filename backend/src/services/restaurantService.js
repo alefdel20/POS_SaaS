@@ -1,3 +1,4 @@
+const { createHash } = require("crypto");
 const pool = require("../db/pool");
 const ApiError = require("../utils/ApiError");
 const { getMexicoCityDate, getMexicoCityTime } = require("../utils/timezone");
@@ -310,8 +311,15 @@ async function getOrderById(businessId, orderId) {
               ) FILTER (WHERE i.id IS NOT NULL),
               '[]'
             ) AS items,
+            -- Subconsulta y no JOIN: unir platillos con pagos repetia cada platillo por cada pago.
             COALESCE(
-              json_agg(p ORDER BY p.created_at ASC) FILTER (WHERE p.id IS NOT NULL),
+              (SELECT json_agg(json_build_object(
+                 'id', p.id, 'business_id', p.business_id, 'order_id', p.order_id, 'payment_method', p.payment_method,
+                 'amount', p.amount, 'tip_amount', p.tip_amount, 'diner_number', p.diner_number, 'notes', p.notes,
+                 'created_by', p.created_by, 'created_at', p.created_at, 'sale_id', p.sale_id,
+                 'paid_at', to_char(p.created_at, 'HH24:MI')
+               ) ORDER BY p.created_at ASC, p.id ASC)
+               FROM restaurant_payments p WHERE p.order_id = o.id AND p.business_id = o.business_id),
               '[]'
             ) AS payments
      FROM restaurant_orders o
@@ -319,8 +327,6 @@ async function getOrderById(businessId, orderId) {
      JOIN restaurant_zones z ON z.id = o.zone_id
      LEFT JOIN restaurant_order_items i
        ON i.order_id = o.id AND i.business_id = o.business_id
-     LEFT JOIN restaurant_payments p
-       ON p.order_id = o.id AND p.business_id = o.business_id
      WHERE o.business_id = $1 AND o.id = $2
      GROUP BY o.id, t.name, z.name`,
     [businessId, orderId]
@@ -570,20 +576,53 @@ async function requestBill(businessId, orderId, actorId, role = null) {
   }
 }
 
-async function closeOrder(businessId, orderId, payments, actorId, role, actor) {
+// Identifica "el mismo pago": cuenta, montos y metodos. La propina dividida no se guarda, asi que no cuenta.
+function buildPaymentFingerprint(orderId, payments) {
+  return createHash("sha256").update(JSON.stringify([
+    Number(orderId),
+    payments.map((payment) => [payment.payment_method, Number(payment.amount), Number(payment.tip_amount || 0)])
+  ])).digest("hex");
+}
+
+// Pago ya registrado con esta llave, o null. Llamar con la cuenta bloqueada (FOR UPDATE):
+// asi dos peticiones simultaneas con la misma llave pasan una por una.
+async function findPaymentByIdempotencyKey(client, businessId, key, fingerprint) {
+  const { rows } = await client.query(
+    `SELECT id, order_id, payment_method, amount, sale_id, idempotency_hash, to_char(created_at, 'HH24:MI') AS paid_at
+     FROM restaurant_payments WHERE business_id = $1 AND idempotency_key = $2`,
+    [businessId, key]
+  );
+  if (!rows[0]) return null;
+  const { idempotency_hash: savedFingerprint, ...payment } = rows[0];
+  if (savedFingerprint !== fingerprint) {
+    throw new ApiError(409, "Este pago ya se registró con otros datos", { code: "PAYMENT_KEY_CONFLICT", payment });
+  }
+  return payment;
+}
+
+async function closeOrder(businessId, orderId, payments, actorId, role, actor, idempotencyKey = null) {
+  const fingerprint = idempotencyKey ? buildPaymentFingerprint(orderId, payments) : null;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
 
     const { rows: orderRows } = await client.query(
       `SELECT * FROM restaurant_orders
-       WHERE business_id = $1 AND id = $2 AND status IN ('open', 'bill_requested')
+       WHERE business_id = $1 AND id = $2
        FOR UPDATE`,
       [businessId, orderId]
     );
-    if (!orderRows.length) throw new ApiError(404, "Active order not found");
     const order = orderRows[0];
+    if (!order) throw new ApiError(404, "Active order not found");
     assertOrderOwnership(order, actorId, role);
+
+    // Antes de revisar el estado: el primer intento ya pudo cerrar la cuenta.
+    const original = idempotencyKey && await findPaymentByIdempotencyKey(client, businessId, idempotencyKey, fingerprint);
+    if (original) {
+      await client.query("COMMIT");
+      return { ...order, sale_id: original.sale_id, replayed: true, payment: original };
+    }
+    if (!["open", "bill_requested"].includes(order.status)) throw new ApiError(404, "Active order not found");
 
     const { rows: totals } = await client.query(
       `SELECT COALESCE(SUM(product_price * quantity), 0) AS total
@@ -608,18 +647,20 @@ async function closeOrder(businessId, orderId, payments, actorId, role, actor) {
     if (nonCashTotal > orderTotal + 0.005) {
       throw new ApiError(400, "Los pagos con tarjeta o transferencia no pueden exceder el total de la cuenta");
     }
-    if (paymentsTotal < orderTotal) {
+    // Tolerancia de medio centavo: sumar pagos parciales deja residuos (10.1 + 20.2 < 30.3).
+    if (paymentsTotal < orderTotal - 0.005) {
       throw new ApiError(
         400,
         `Payment total (${paymentsTotal.toFixed(2)}) is less than order total (${orderTotal.toFixed(2)})`
       );
     }
 
-    for (const payment of payments) {
+    // La llave es del cobro completo y es unica: va solo en su primer pago.
+    for (const [index, payment] of payments.entries()) {
       await client.query(
         `INSERT INTO restaurant_payments
-           (business_id, order_id, payment_method, amount, tip_amount, diner_number, notes, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+           (business_id, order_id, payment_method, amount, tip_amount, diner_number, notes, created_by, idempotency_key, idempotency_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           businessId,
           orderId,
@@ -628,7 +669,9 @@ async function closeOrder(businessId, orderId, payments, actorId, role, actor) {
           payment.tip_amount || 0,
           payment.diner_number || null,
           payment.notes || null,
-          actorId
+          actorId,
+          index === 0 ? idempotencyKey : null,
+          index === 0 ? fingerprint : null
         ]
       );
     }
@@ -802,6 +845,8 @@ module.exports = {
   updateItemStatus,
   requestBill,
   closeOrder,
+  buildPaymentFingerprint,
+  findPaymentByIdempotencyKey,
   getKitchenDisplay,
   markItemPrepared,
 };

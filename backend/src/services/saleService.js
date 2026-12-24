@@ -1,3 +1,4 @@
+const { createHash } = require("crypto");
 const pool = require("../db/pool");
 const ApiError = require("../utils/ApiError");
 const { recomputeDailyCut } = require("./dailyCutService");
@@ -114,8 +115,9 @@ function parseTransferNotes(notes) {
 
 function mapSaleRow(row) {
   if (!row) return null;
+  const { idempotency_key: _key, idempotency_hash: _hash, ...sale } = row;
   return {
-    ...row,
+    ...sale,
     status: row.status || "completed",
     cancellation_reason: row.cancellation_reason || null,
     cancelled_by: row.cancelled_by || null,
@@ -490,6 +492,48 @@ async function recordHealthcareDispensingLog({ prescriptionItem, saleId, quantit
   );
 }
 
+// Identifica "el mismo cobro": carrito, precio y pago. cash_received queda fuera a proposito:
+// recibir otro billete no cambia la venta.
+function buildSaleFingerprint(payload) {
+  const items = payload.items.map((item) => JSON.stringify([
+    Number(item.product_id) || null, Number(item.kit_id) || null, Number(item.quantity),
+    item.unit_price === undefined ? null : Number(item.unit_price), Number(item.prescription_item_id) || null
+  ])).sort();
+  return createHash("sha256").update(JSON.stringify([
+    items,
+    payload.payment_method,
+    payload.sale_type || "ticket",
+    payload.customer?.name?.trim() || null,
+    payload.customer?.phone?.trim() || null,
+    Number(payload.initial_payment || 0),
+    payload.cart_discount_type || null,
+    payload.cart_discount_type ? Number(payload.cart_discount_value || 0) : 0,
+    Number(payload.prescription_id) || null,
+    Boolean(payload.requires_administrative_invoice),
+    payload.invoice_data || null
+  ])).digest("hex");
+}
+
+// Venta ya registrada con esta llave, o null. El candado hace que dos peticiones simultaneas
+// con la misma llave pasen una por una: la segunda ya encuentra la venta de la primera.
+async function findSaleByIdempotencyKey(client, businessId, key, fingerprint) {
+  await client.query("SELECT pg_advisory_xact_lock($1::int, hashtext($2))", [businessId, `sale:${key}`]);
+  const { rows } = await client.query(
+    "SELECT * FROM sales WHERE business_id = $1 AND idempotency_key = $2",
+    [businessId, key]
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const cancelled = row.status === "cancelled";
+  if (cancelled || row.idempotency_hash !== fingerprint) {
+    throw new ApiError(409, cancelled
+      ? `La venta #${row.id} de este cobro ya fue cancelada`
+      : `Este cobro ya se registró con otros datos en la venta #${row.id}`,
+    { code: "SALE_KEY_CONFLICT", id: row.id, total: row.total, sale_date: row.sale_date, sale_time: row.sale_time, cancelled });
+  }
+  return mapSaleRow(row);
+}
+
 async function createSale(payload, user, branchId = null) {
   if (!payload.items?.length) throw new ApiError(400, "Sale requires at least one item");
   if (payload.payment_method === "credit" && !canUseCreditCollections(user?.pos_type)) throw new ApiError(409, "Credit sales are not available for this business type");
@@ -502,9 +546,31 @@ async function createSale(payload, user, branchId = null) {
 
   const businessId = requireActorBusinessId(user);
   const prescriptionId = payload.prescription_id ? Number(payload.prescription_id) : null;
+  // Minusculas: el UUID se compara igual en Postgres, pero hashtext distingue mayusculas.
+  const idempotencyKey = payload.idempotency_key ? String(payload.idempotency_key).toLowerCase() : null;
+  const fingerprint = idempotencyKey ? buildSaleFingerprint(payload) : null;
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    if (idempotencyKey) {
+      const original = await findSaleByIdempotencyKey(client, businessId, idempotencyKey, fingerprint);
+      if (original) {
+        await client.query("COMMIT");
+        // El primer intento pudo fallar despues de guardar la venta y antes de actualizar el corte.
+        await recomputeDailyCut(original.sale_date, user).catch((error) => console.error("[createSale] recomputeDailyCut error:", error.message));
+        return {
+          sale: original,
+          warnings: [],
+          receipt: {
+            bank_details: original.payment_method === "transfer" ? original.transfer_snapshot : null,
+            balance_due: Number(original.balance_due),
+            invoice_status: original.invoice_status,
+            stamp_status: original.stamp_status
+          },
+          replayed: true
+        };
+      }
+    }
     let prescriptionSnapshot = null;
     if (prescriptionId) {
       const { rows: prescriptionRows } = await client.query(
@@ -743,11 +809,12 @@ async function createSale(payload, user, branchId = null) {
         user_id, business_id, payment_method, sale_type, subtotal, total, total_cost, customer_name, customer_phone,
         initial_payment, balance_due, invoice_data, notes, company_profile_id, transfer_snapshot, invoice_status,
         stamp_status, stamp_movement_id, stamp_snapshot, sale_date, sale_time, created_at, requires_administrative_invoice, status,
-        branch_id, client_id, cart_discount_type, cart_discount_value, cart_discount_amount, due_date
+        branch_id, client_id, cart_discount_type, cart_discount_value, cart_discount_amount, due_date,
+        idempotency_key, idempotency_hash
       )
-      VALUES ($1, $2, $3, $4, $5, $24, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, CURRENT_TIMESTAMP, $21, 'completed', $22, $23, $25, $26, $27, $28)
+      VALUES ($1, $2, $3, $4, $5, $24, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, CURRENT_TIMESTAMP, $21, 'completed', $22, $23, $25, $26, $27, $28, $29, $30)
       RETURNING *`,
-      [user.id, businessId, payload.payment_method || "cash", saleType, total, totalCost, customerName, customerPhone, initialPayment, balanceDue, JSON.stringify(invoiceData), payload.notes || "", companyProfile?.id || null, JSON.stringify(transferSnapshot), invoiceStatus, stampStatus, stampMovement?.id || null, JSON.stringify(stampSnapshot), getMexicoCityDate(), safeSaleTime, requiresAdministrativeInvoice, branchId, clientId, totalFinal, cartDiscountType, cartDiscountValue, cartDiscountAmount, dueDateStr]
+      [user.id, businessId, payload.payment_method || "cash", saleType, total, totalCost, customerName, customerPhone, initialPayment, balanceDue, JSON.stringify(invoiceData), payload.notes || "", companyProfile?.id || null, JSON.stringify(transferSnapshot), invoiceStatus, stampStatus, stampMovement?.id || null, JSON.stringify(stampSnapshot), getMexicoCityDate(), safeSaleTime, requiresAdministrativeInvoice, branchId, clientId, totalFinal, cartDiscountType, cartDiscountValue, cartDiscountAmount, dueDateStr, idempotencyKey, fingerprint]
     );
     const sale = mapSaleRow(saleRows[0]);
 
@@ -1095,5 +1162,6 @@ module.exports = {
   listSales, listRecentSales, getSaleDetail, getSalesTrends, createSale, cancelSale,
   buildValidSaleStatusClause, getRecentProductsByUser,
   // exported for unit testing only (Fase 5, Parte B — dispensacion)
-  recordPrescriptionItemDispensing
+  recordPrescriptionItemDispensing,
+  buildSaleFingerprint
 };

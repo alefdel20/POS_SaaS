@@ -14,7 +14,14 @@ type RequestOptions = RequestInit & {
 // plain { message } from ApiError, or JSON parsing itself failing) falls
 // back to the existing translateErrorMessage(message) behavior unchanged.
 async function extractErrorMessage(response: Response): Promise<string> {
-  const errorBody = await response.json().catch(() => ({ message: "Request failed" }));
+  return getErrorMessage(await readErrorBody(response));
+}
+
+function readErrorBody(response: Response) {
+  return response.json().catch(() => ({ message: "Request failed" }));
+}
+
+function getErrorMessage(errorBody: { message?: string; details?: any }): string {
   if (Array.isArray(errorBody.details) && errorBody.details.length) {
     return buildValidationErrorMessage(errorBody.details);
   }
@@ -40,8 +47,10 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   });
 
   if (!response.ok) {
-    const requestError = new Error(await extractErrorMessage(response)) as Error & { status?: number };
+    const errorBody = await readErrorBody(response);
+    const requestError = new Error(getErrorMessage(errorBody)) as Error & { status?: number; details?: unknown };
     requestError.status = response.status;
+    requestError.details = errorBody.details;
     throw requestError;
   }
 

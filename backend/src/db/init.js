@@ -6,7 +6,7 @@ const SEED_BUSINESS = { name: "Negocio Semilla", slug: "default" };
 // IMPORTANTE: incrementar este marcador cada vez que se edite el DDL de este archivo. Se guarda en
 // schema_meta al terminar la migracion; si coincide al arrancar, ensureDatabaseCompatibility() no
 // ejecuta DDL. Sin el incremento, los cambios nuevos de esquema NO se aplican en BDs ya migradas.
-const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-23 RESTAURANT-PAYMENTS-SALE-ID-1 ===";
+const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-24 RESTAURANT-PAYMENTS-IDEMPOTENCY-1 ===";
 // Clave fija (bigint, forma de un solo argumento) del advisory lock que serializa la migracion entre
 // instancias. Los demas advisory locks del backend usan la forma (int, int), que en Postgres es un
 // espacio de claves distinto, asi que no colisionan. No cambiar: todas las instancias deben usar la misma.
@@ -1249,6 +1249,10 @@ async function ensureSchema(client) {
     // Links each payment to the sale it settled, so split payments report each method with its amount.
     "ALTER TABLE restaurant_payments ADD COLUMN IF NOT EXISTS sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL",
     "CREATE INDEX IF NOT EXISTS idx_restaurant_payments_sale_id ON restaurant_payments(sale_id)",
+    // Un reintento de pago con la misma llave devuelve el pago original (migracion 66).
+    "ALTER TABLE restaurant_payments ADD COLUMN IF NOT EXISTS idempotency_key UUID",
+    "ALTER TABLE restaurant_payments ADD COLUMN IF NOT EXISTS idempotency_hash CHAR(64)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_restaurant_payments_business_idempotency_key ON restaurant_payments(business_id, idempotency_key) WHERE idempotency_key IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_modifier_groups_business ON restaurant_modifier_groups(business_id)",
     "CREATE INDEX IF NOT EXISTS idx_modifiers_group ON restaurant_modifiers(group_id)",
     "CREATE INDEX IF NOT EXISTS idx_order_item_modifiers_item ON restaurant_order_item_modifiers(order_item_id)",
@@ -2388,6 +2392,10 @@ async function ensureConstraints(client) {
     "CREATE INDEX IF NOT EXISTS idx_product_suppliers_business_id ON product_suppliers(business_id)",
     "CREATE INDEX IF NOT EXISTS idx_sales_business_id ON sales(business_id)",
     "CREATE INDEX IF NOT EXISTS idx_sales_business_sale_date_status ON sales(business_id, sale_date, status)",
+    // Un reintento de cobro con la misma llave devuelve la venta original (migracion 65).
+    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS idempotency_key UUID",
+    "ALTER TABLE sales ADD COLUMN IF NOT EXISTS idempotency_hash CHAR(64)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_business_idempotency_key ON sales(business_id, idempotency_key) WHERE idempotency_key IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_sale_items_business_id ON sale_items(business_id)",
     "CREATE INDEX IF NOT EXISTS idx_credit_payments_business_id ON credit_payments(business_id)",
     "CREATE INDEX IF NOT EXISTS idx_daily_cuts_business_id ON daily_cuts(business_id)",

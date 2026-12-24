@@ -27,6 +27,7 @@ const cancelValidation = [
   validateRequest
 ];
 const createValidation = [
+  body("idempotency_key").optional({ values: "falsy" }).isUUID(),
   body("payment_method").isIn(["cash", "card", "credit", "transfer"]),
   body("sale_type").optional().isIn(["ticket", "invoice"]),
   body("customer.name").optional({ values: "falsy" }).trim(),
@@ -80,7 +81,8 @@ const getSalesTrends = asyncHandler(async (req, res) => {
 
 const createSale = asyncHandler(async (req, res) => {
   const branchId = req.user.branch_id ?? req.auth?.branch_id ?? null;
-  res.status(201).json(await saleService.createSale(req.body, req.user, branchId));
+  const result = await saleService.createSale(req.body, req.user, branchId);
+  res.status(result.replayed ? 200 : 201).json(result);
 });
 
 const cancelSale = asyncHandler(async (req, res) => {

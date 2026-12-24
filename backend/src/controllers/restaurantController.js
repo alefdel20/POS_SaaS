@@ -1,4 +1,5 @@
 const { body, param, query } = require("express-validator");
+const ApiError = require("../utils/ApiError");
 const asyncHandler = require("../utils/asyncHandler");
 const validateRequest = require("../middleware/validateRequest");
 const restaurantService = require("../services/restaurantService");
@@ -44,7 +45,13 @@ const addItemsValidation = [
   validateRequest
 ];
 
+const splitPaymentValidation = [
+  body("idempotency_key").optional({ values: "falsy" }).isUUID(),
+  validateRequest
+];
+
 const closeOrderValidation = [
+  body("idempotency_key").optional({ values: "falsy" }).isUUID(),
   body("payments").isArray({ min: 1 }).withMessage("payments must be a non-empty array"),
   body("payments.*.payment_method").isIn(["cash", "card", "transfer"]).withMessage("payment_method must be cash, card or transfer"),
   body("payments.*.amount").isFloat({ gt: 0 }).withMessage("amount must be a positive number"),
@@ -239,7 +246,8 @@ const closeOrder = asyncHandler(async (req, res) => {
     req.body.payments,
     req.user.id,
     req.user.role,
-    req.user
+    req.user,
+    req.body.idempotency_key || null
   );
   try {
     emitToRoom(businessId, "order_closed", { orderId, tableId: order.table_id });
@@ -260,6 +268,11 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
     return res.status(400).json({ error: "Método de pago inválido" });
   }
 
+  const idempotencyKey = req.body.idempotency_key || null;
+  const fingerprint = idempotencyKey
+    ? restaurantService.buildPaymentFingerprint(orderId, [{ payment_method: method, amount }])
+    : null;
+
   const client = await pool.connect();
   let orderClosed = false;
   let newTotal = 0;
@@ -270,15 +283,18 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
 
     // Query 1: bloquear la orden con FOR UPDATE (sin GROUP BY)
     const { rows: orders } = await client.query(
-      `SELECT id, table_id, order_number
+      `SELECT id, table_id, order_number, status
        FROM restaurant_orders
-       WHERE id = $1 AND business_id = $2 AND status = 'bill_requested'
+       WHERE id = $1 AND business_id = $2
        FOR UPDATE`,
       [orderId, businessId]
     );
-    if (!orders.length) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ error: "Orden no encontrada o no está lista para cobrar" });
+    // Antes de revisar el estado: el primer intento ya pudo cerrar la cuenta.
+    const original = orders.length && idempotencyKey
+      ? await restaurantService.findPaymentByIdempotencyKey(client, businessId, idempotencyKey, fingerprint)
+      : null;
+    if (!orders.length || (!original && orders[0].status !== "bill_requested")) {
+      throw new ApiError(404, "Orden no encontrada o no está lista para cobrar");
     }
 
     // Query 2: calcular total real de ítems no cancelados
@@ -298,20 +314,30 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
     );
     const alreadyPaid = parseFloat(existing[0].paid);
     const remainingBalance = Math.max(Math.round((orderTotalVal - alreadyPaid) * 100) / 100, 0);
+    if (original) {
+      await client.query("COMMIT");
+      return res.json({
+        success: true,
+        paid: alreadyPaid,
+        remaining: remainingBalance,
+        order_closed: orders[0].status === "paid",
+        replayed: true,
+        payment: original
+      });
+    }
     // Each part must fit the remaining balance, so the payments of the sale add up to its total.
     // Up to $0.10 over is cent rounding of equal parts (200/3 -> 3 x 66.67): record only what was owed.
     if (parseFloat(amount) > remainingBalance + 0.10) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ error: `El pago excede el saldo pendiente ($${remainingBalance.toFixed(2)})` });
+      throw new ApiError(400, `El pago excede el saldo pendiente ($${remainingBalance.toFixed(2)})`);
     }
     const newAmount = Math.min(parseFloat(amount), remainingBalance);
     newTotal = alreadyPaid + newAmount;
 
     await client.query(
       `INSERT INTO restaurant_payments
-         (business_id, order_id, payment_method, amount, tip_amount, diner_number, created_by)
-       VALUES ($1, $2, $3, $4, 0, NULL, $5)`,
-      [businessId, orderId, method, newAmount, actorId]
+         (business_id, order_id, payment_method, amount, tip_amount, diner_number, created_by, idempotency_key, idempotency_hash)
+       VALUES ($1, $2, $3, $4, 0, NULL, $5, $6, $7)`,
+      [businessId, orderId, method, newAmount, actorId, idempotencyKey, fingerprint]
     );
 
     if (newTotal >= orderTotalVal - 0.005) {
@@ -522,6 +548,7 @@ module.exports = {
   orderValidation,
   addItemsValidation,
   closeOrderValidation,
+  splitPaymentValidation,
   getZones,
   createZone,
   updateZone,
