@@ -101,14 +101,14 @@ export function DashboardPage() {
         {shortcuts.length ? (
           <div className="inline-actions quick-filter-row">
             {shortcuts.map((shortcut) => (
-              <Link className="button ghost" key={shortcut.path} to={shortcut.path}>
+              <Link className="button ghost hover-lift" key={shortcut.path} to={shortcut.path}>
                 {shortcut.label}
               </Link>
             ))}
             {isManagement ? (
               <>
                 <Link
-                  className="button ghost"
+                  className="button ghost hover-lift"
                   style={adminApprovals?.pending === 0 ? { opacity: 0.5 } : undefined}
                   to={approvalPath}
                 >
@@ -116,13 +116,13 @@ export function DashboardPage() {
                 </Link>
                 {restockShortcuts.length ? (
                   restockShortcuts.map((shortcut) => (
-                    <Link className="button ghost" key={shortcut.path} to={shortcut.path}>
+                    <Link className="button ghost hover-lift" key={shortcut.path} to={shortcut.path}>
                       {shortcut.label}
                     </Link>
                   ))
                 ) : (
                   <Link
-                    className="button ghost"
+                    className="button ghost hover-lift"
                     style={summary?.low_stock_products === 0 ? { opacity: 0.5 } : undefined}
                     to={restockPath}
                   >

@@ -357,7 +357,7 @@ export function MedicalAppointmentsPage() {
         </div>
 
         {calendarView === "day" ? (
-          <div className="page-grid two-columns dashboard-grid">
+          <div className="page-grid two-columns dashboard-grid fade-in" key="day">
             <div className="timeline-list">
               {appointments.map((appointment) => (
                 <button className={`timeline-card ${appointment.id === selectedId ? "timeline-card-active" : ""}`} key={appointment.id} onClick={() => setSelectedId(appointment.id)} type="button">
@@ -396,7 +396,7 @@ export function MedicalAppointmentsPage() {
             </div>
           </div>
         ) : (
-          <div className="timeline-list">
+          <div className="timeline-list fade-in" key="month">
             {Object.entries(appointmentsByDate).map(([date, dayAppointmentsGroup]) => (
               <div className="info-card" key={date}>
                 <div className="panel-header">

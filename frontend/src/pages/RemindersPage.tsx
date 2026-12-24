@@ -473,7 +473,7 @@ export function RemindersPage() {
           {loading ? <p className="muted">Cargando recordatorios...</p> : null}
 
           {!loading && calendarView === "month" ? (
-            <div className="stack-list">
+            <div className="stack-list fade-in">
               <div className="calendar-month-nav">
                 <button className="button ghost" onClick={() => setSelectedMonth((current) => shiftMonth(current, -1))} type="button">Mes anterior</button>
                 <strong>{formatMonthLabel(selectedMonth)}</strong>
@@ -538,7 +538,7 @@ export function RemindersPage() {
           ) : null}
 
           {!loading && calendarView === "day" ? (
-            <div className="stack-list">
+            <div className="stack-list fade-in">
               <div className="inline-actions">
                 <label>
                   Fecha
@@ -600,7 +600,7 @@ export function RemindersPage() {
           {showForm ? reminderForm : null}
           {loading ? <p className="muted">Cargando recordatorios...</p> : null}
           {!loading ? (
-            <div className="stack-list">
+            <div className="stack-list fade-in">
               {reminders.map((reminder) => (
                 <article key={`list-${getReminderIdentityKey(reminder)}-${normalizeDateKey(reminder.due_date)}`} className="reminder-card">
                   <div>

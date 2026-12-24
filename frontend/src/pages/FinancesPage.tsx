@@ -296,7 +296,7 @@ export function FinancesPage() {
       </div>
 
       {view === "expenses" ? (
-        <div className="page-grid two-columns">
+        <div className="page-grid two-columns fade-in">
           <form className="panel grid-form" onSubmit={createOrUpdateExpense}>
             <div className="panel-header">
               <h2>{editingExpenseId ? "Editar gasto" : "Gastos"}</h2>
@@ -396,7 +396,7 @@ export function FinancesPage() {
       ) : null}
 
       {view === "fixed-expenses" ? (
-        <div className="page-grid two-columns">
+        <div className="page-grid two-columns fade-in">
           <form className="panel grid-form" onSubmit={createOrUpdateFixedExpense}>
             <div className="panel-header">
               <h2>{editingFixedExpenseId ? "Editar gasto fijo" : "Gastos fijos"}</h2>
@@ -508,7 +508,7 @@ export function FinancesPage() {
       ) : null}
 
       {view === "owner-debt" ? (
-        <div className="page-grid two-columns">
+        <div className="page-grid two-columns fade-in">
           <form className="panel grid-form" onSubmit={createOwnerLoan}>
             <div className="panel-header">
               <h2>Deuda del dueno</h2>

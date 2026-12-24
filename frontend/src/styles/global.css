@@ -22,6 +22,29 @@
   --modal-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
   --sidebar-rail-width: 64px;
   --sidebar-width: 320px;
+  --motion-fast: 150ms;
+  --motion-base: 200ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+}
+
+/* Solo opacity y sin fill-mode: un transform o un contexto de apilamiento permanente
+   descolocaria o taparia los modales, que se renderizan dentro de la pagina. */
+.fade-in {
+  animation: fade-in var(--motion-base) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hover-lift {
+    transition: transform var(--motion-fast) var(--ease-out);
+  }
+
+  .hover-lift:hover {
+    transform: scale(1.02);
+  }
 }
 
 :root,
@@ -166,6 +189,7 @@ td {
   background: rgba(2, 6, 23, 0.3);
   backdrop-filter: blur(2px);
   z-index: 55;
+  animation: fade-in var(--motion-base) var(--ease-out);
 }
 
 .sidebar {
@@ -1082,6 +1106,19 @@ td {
   overflow-y: auto;
   background: var(--modal-backdrop);
   z-index: 40;
+  animation: fade-in var(--motion-fast) var(--ease-out);
+}
+
+@media (min-width: 1025px) {
+  .modal-backdrop {
+    backdrop-filter: blur(4px);
+  }
+
+  /* Un modal abierto sobre otro (anidado o hermano) no suma un segundo blur. */
+  .modal-backdrop .modal-backdrop,
+  .modal-backdrop ~ .modal-backdrop {
+    backdrop-filter: none;
+  }
 }
 
 .modal-card {
@@ -4141,5 +4178,20 @@ td {
 
   .restock-status-action {
     min-height: 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 0.01ms y no "none": los eventos animationend/transitionend se siguen disparando. */
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .hover-lift:hover {
+    transform: none;
   }
 }

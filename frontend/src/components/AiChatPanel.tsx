@@ -536,6 +536,7 @@ export function AiChatPanel({
 
   return (
     <div
+      className="fade-in"
       style={{
         position: "fixed",
         bottom: "88px",

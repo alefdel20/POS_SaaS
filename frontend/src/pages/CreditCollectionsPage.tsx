@@ -554,7 +554,7 @@ export function CreditCollectionsPage() {
         </button>
       </div>
       {activeTab === "deudores" ? (
-      <section className="page-grid two-columns">
+      <section className="page-grid two-columns fade-in" key="deudores">
       <div className="panel">
         <div className="panel-header">
           <div>
@@ -1159,7 +1159,7 @@ export function CreditCollectionsPage() {
       ) : null}
     </section>
     ) : (
-    <section className="page-grid">
+    <section className="page-grid fade-in" key="clientes">
       <div className="panel">
         <div className="panel-header">
           <div>

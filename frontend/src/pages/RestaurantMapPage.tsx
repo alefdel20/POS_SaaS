@@ -182,11 +182,11 @@ export function RestaurantMapPage() {
 
           {/* ── Table grid ── */}
           {!activeZone || activeZone.tables.length === 0 ? (
-            <div className="empty-state-card">
+            <div className="empty-state-card fade-in" key={activeZoneId}>
               <p className="muted" style={{ margin: 0 }}>No hay mesas activas en esta zona.</p>
             </div>
           ) : (
-            <div className="product-grid">
+            <div className="product-grid fade-in" key={activeZoneId}>
               {activeZone.tables.map((table) => {
                 const isActive = table.status === "occupied" || table.status === "bill_requested";
                 const elapsed = isActive && table.current_order_opened_at
@@ -203,7 +203,7 @@ export function RestaurantMapPage() {
                   <button
                     key={table.id}
                     type="button"
-                    className="catalog-card"
+                    className={`catalog-card${isClickable ? " hover-lift" : ""}`}
                     onClick={() => handleTableClick(table)}
                     style={{
                       border: `2px solid ${borderColor}`,

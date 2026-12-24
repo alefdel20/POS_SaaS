@@ -584,7 +584,7 @@ export function SuppliersPage() {
             </div>
 
             {activeTab === "overview" ? (
-              <>
+              <div className="fade-in">
                 <div className="info-card">
                   <p>Correo: {selectedSupplier.email || "-"}</p>
                   <p>Telefono: {selectedSupplier.phone || "-"}</p>
@@ -599,11 +599,11 @@ export function SuppliersPage() {
                     <div className="info-card compact-box"><strong>{catalogData.summary.cost_changes}</strong><span className="muted">Con cambio de costo</span></div>
                   </div>
                 ) : null}
-              </>
+              </div>
             ) : null}
 
             {activeTab === "catalog" ? (
-              <>
+              <div className="fade-in">
                 <div className="info-card supplier-catalog-guide">
                   <strong>Catalogo del proveedor</strong>
                   <p className="muted">Aqui subes la lista del proveedor y revisas costos. Tus productos de venta siguen administrandose en Productos.</p>
@@ -723,11 +723,11 @@ export function SuppliersPage() {
                 ) : (
                   <p className="muted">Cargando catalogo del proveedor.</p>
                 )}
-              </>
+              </div>
             ) : null}
 
             {activeTab === "linked" ? (
-              <div className="table-wrap">
+              <div className="table-wrap fade-in">
                 <table>
                   <thead>
                     <tr>
@@ -777,7 +777,7 @@ export function SuppliersPage() {
             ) : null}
 
             {activeTab === "history" ? (
-              <div className="table-wrap">
+              <div className="table-wrap fade-in">
                 <table>
                   <thead>
                     <tr>
