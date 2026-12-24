@@ -6,7 +6,7 @@ const SEED_BUSINESS = { name: "Negocio Semilla", slug: "default" };
 // IMPORTANTE: incrementar este marcador cada vez que se edite el DDL de este archivo. Se guarda en
 // schema_meta al terminar la migracion; si coincide al arrancar, ensureDatabaseCompatibility() no
 // ejecuta DDL. Sin el incremento, los cambios nuevos de esquema NO se aplican en BDs ya migradas.
-const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-14 TICKET-EXTRACTIONS-1 ===";
+const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-23 RESTAURANT-PAYMENTS-SALE-ID-1 ===";
 // Clave fija (bigint, forma de un solo argumento) del advisory lock que serializa la migracion entre
 // instancias. Los demas advisory locks del backend usan la forma (int, int), que en Postgres es un
 // espacio de claves distinto, asi que no colisionan. No cambiar: todas las instancias deben usar la misma.
@@ -1246,6 +1246,9 @@ async function ensureSchema(client) {
     "CREATE INDEX IF NOT EXISTS idx_restaurant_order_items_order_id ON restaurant_order_items(order_id)",
     "CREATE INDEX IF NOT EXISTS idx_restaurant_order_items_status ON restaurant_order_items(business_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_restaurant_payments_order_id ON restaurant_payments(order_id)",
+    // Links each payment to the sale it settled, so split payments report each method with its amount.
+    "ALTER TABLE restaurant_payments ADD COLUMN IF NOT EXISTS sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL",
+    "CREATE INDEX IF NOT EXISTS idx_restaurant_payments_sale_id ON restaurant_payments(sale_id)",
     "CREATE INDEX IF NOT EXISTS idx_modifier_groups_business ON restaurant_modifier_groups(business_id)",
     "CREATE INDEX IF NOT EXISTS idx_modifiers_group ON restaurant_modifiers(group_id)",
     "CREATE INDEX IF NOT EXISTS idx_order_item_modifiers_item ON restaurant_order_item_modifiers(order_item_id)",

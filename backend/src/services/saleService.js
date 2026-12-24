@@ -155,6 +155,9 @@ function normalizeDisplayQuantity(rawDisplayUnit, rawDisplayQuantity) {
   return { displayUnit, displayQuantity: displayQuantityValue };
 }
 
+// Same SKU as initialCatalogSeedService.VETERINARY_CONSULTATION_SKU (charged from PrescriptionCheckoutPage).
+const VARIABLE_PRICE_SERVICE_SKU = "SERV-CONSULTA";
+
 function hasMoreThanThreeDecimals(value) {
   return Math.abs(Number(value) * 1000 - Math.round(Number(value) * 1000)) > 1e-9;
 }
@@ -329,6 +332,14 @@ async function getSaleDetail(saleId, actor) {
      ORDER BY payment_date ASC, id ASC`,
     [saleId, sale.business_id]
   );
+  // Restaurant split payments (empty for every other sale).
+  const { rows: splitPaymentRows } = await pool.query(
+    `SELECT id, payment_method, amount, tip_amount, created_at
+     FROM restaurant_payments
+     WHERE sale_id = $1 AND business_id = $2
+     ORDER BY id ASC`,
+    [saleId, sale.business_id]
+  );
 
   return {
     ...sale,
@@ -342,6 +353,7 @@ async function getSaleDetail(saleId, actor) {
       payments: paymentRows.map((payment) => ({ ...payment, amount: Number(payment.amount) }))
     } : null,
     transfer_info: sale.payment_method === "transfer" ? sale.transfer_snapshot : null,
+    payments: splitPaymentRows.map((payment) => ({ ...payment, amount: Number(payment.amount), tip_amount: Number(payment.tip_amount) })),
     invoice_info: sale.sale_type === "invoice" ? {
       status: sale.invoice_status,
       stamp_status: sale.stamp_status,
@@ -561,7 +573,9 @@ async function createSale(payload, user, branchId = null) {
         : product.liquidation_price !== null && ((Number(product.recent_units_sold || 0) === 0 && isOlderThan21Days(product.created_at)) || nearExpiry)
           ? product.liquidation_price
           : product.price;
-      const unitPrice = normalizeMoneyValue(item.unit_price ?? effectivePrice, "Unit price");
+      // Server decides the price; only the vet consultation service (catalog price $0) takes a captured amount (>= 0).
+      const isVariablePriceService = String(product.sku || "").toUpperCase() === VARIABLE_PRICE_SERVICE_SKU;
+      const unitPrice = normalizeMoneyValue(isVariablePriceService ? (item.unit_price ?? effectivePrice) : effectivePrice, "Unit price");
       const unitCost = normalizeMoneyValue(product.cost_price || 0, "Unit cost");
       const subtotal = multiplyMoney(unitPrice, quantity);
       total = roundToScale(total + subtotal, 5);

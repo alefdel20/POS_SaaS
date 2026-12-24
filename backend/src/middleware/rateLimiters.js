@@ -42,6 +42,12 @@ const authedResetLimiter = buildAuthedLimiter({
   message: "Demasiados restablecimientos de contraseña. Por favor intenta más tarde."
 });
 
+// GET /auth/me runs on every app load: per-user and generous, never shared with the login limiter.
+const authMeLimiter = buildAuthedLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 300
+});
+
 // POST /sales — legitimate high-frequency POS action.
 const saleCreationLimiter = buildAuthedLimiter({
   windowMs: 60 * 1000,
@@ -68,6 +74,7 @@ module.exports = {
   buildPublicLimiter,
   passwordResetLimiter,
   authedResetLimiter,
+  authMeLimiter,
   saleCreationLimiter,
   openpayCheckoutLimiter,
   exportLimiter

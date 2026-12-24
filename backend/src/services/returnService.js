@@ -2,6 +2,8 @@ const pool = require("../db/pool");
 const ApiError = require("../utils/ApiError");
 const { requireActorBusinessId } = require("../utils/tenant");
 const { normalizeRole } = require("../utils/roles");
+const { recomputeDailyCut } = require("./dailyCutService");
+const { getMexicoCityDate } = require("../utils/timezone");
 
 const MANAGER_ROLES = new Set(["superusuario", "admin", "gerente"]);
 const CASHIER_ROLES = new Set(["cajero"]);
@@ -104,73 +106,102 @@ async function createReturn(saleId, body, actor) {
   try {
     await client.query("BEGIN");
 
+    // FOR UPDATE serializes concurrent returns on the same sale, so the limits below hold.
     const { rows: saleRows } = await client.query(
-      `SELECT id, status FROM sales WHERE id = $1 AND business_id = $2 FOR UPDATE`,
+      `SELECT id, status, payment_method, subtotal, total FROM sales WHERE id = $1 AND business_id = $2 FOR UPDATE`,
       [saleId, businessId]
     );
     if (!saleRows[0]) throw new ApiError(404, "Sale not found");
-    if ((saleRows[0].status || "completed") === "cancelled") {
+    const sale = saleRows[0];
+    if ((sale.status || "completed") === "cancelled") {
       throw new ApiError(409, "Cannot create a return for a cancelled sale");
+    }
+    // Pending: refunding credit sales needs a balance adjustment that does not exist yet.
+    if (resolution_type === "refund_cash" && sale.payment_method === "credit") {
+      throw new ApiError(409, "No se puede reembolsar en efectivo una venta a crédito. Usa nota de crédito o cambio de producto.");
     }
 
     const saleItemIds = items.map((i) => Number(i.sale_item_id));
     const { rows: saleItemRows } = await client.query(
-      `SELECT id, quantity FROM sale_items
+      `SELECT id, product_id, quantity, unit_price FROM sale_items
        WHERE sale_id = $1 AND business_id = $2 AND id = ANY($3::int[])`,
       [saleId, businessId, saleItemIds]
     );
-    const saleItemMap = new Map(saleItemRows.map((r) => [r.id, Number(r.quantity)]));
+    const saleItemMap = new Map(saleItemRows.map((r) => [r.id, r]));
 
     for (const saleItemId of saleItemIds) {
       if (!saleItemMap.has(saleItemId)) {
         throw new ApiError(400, `sale_item_id ${saleItemId} does not belong to sale ${saleId}`);
       }
+      if (!saleItemMap.get(saleItemId).product_id) {
+        throw new ApiError(400, "La devolución de kits no está disponible");
+      }
     }
 
-    // Sum already-returned quantities per sale_item from approved returns
+    // Previous returns that still count against the sale: approved and pending (rejected ones free it up).
     const { rows: alreadyReturnedRows } = await client.query(
       `SELECT ri.sale_item_id, COALESCE(SUM(ri.quantity_returned), 0) AS returned_qty
        FROM return_items ri
        JOIN returns r ON r.id = ri.return_id
        WHERE ri.sale_item_id = ANY($1::int[])
          AND r.business_id = $2
-         AND r.status = 'approved'
+         AND r.status IN ('approved', 'pending')
        GROUP BY ri.sale_item_id`,
       [saleItemIds, businessId]
     );
     const alreadyReturnedMap = new Map(
       alreadyReturnedRows.map((r) => [Number(r.sale_item_id), Number(r.returned_qty)])
     );
+    const { rows: returnedAmountRows } = await client.query(
+      `SELECT COALESCE(SUM(total_returned), 0) AS amount
+       FROM returns WHERE sale_id = $1 AND business_id = $2 AND status IN ('approved', 'pending')`,
+      [saleId, businessId]
+    );
+    const alreadyReturnedAmount = Number(returnedAmountRows[0].amount);
+
+    // Line prices are pre cart-discount; scale them so refunds match what the customer actually paid.
+    const saleSubtotal = Number(sale.subtotal);
+    const discountFactor = saleSubtotal > 0 ? Math.min(Number(sale.total) / saleSubtotal, 1) : 1;
+    const roundMoney5 = (value) => Math.round(value * 100000) / 100000;
 
     let totalReturned = 0;
+    const requestedQty = new Map();
+    const normalizedItems = [];
     for (const item of items) {
       const saleItemId = Number(item.sale_item_id);
       const qtyReturned = Number(item.quantity_returned);
-      const originalQty = saleItemMap.get(saleItemId);
-      const alreadyReturned = alreadyReturnedMap.get(saleItemId) ?? 0;
-      const available = originalQty - alreadyReturned;
-      if (qtyReturned <= 0) {
+      const saleItem = saleItemMap.get(saleItemId);
+      const alreadyReturned = (alreadyReturnedMap.get(saleItemId) ?? 0) + (requestedQty.get(saleItemId) ?? 0);
+      const available = Number(saleItem.quantity) - alreadyReturned;
+      if (!(qtyReturned > 0)) {
         throw new ApiError(400, `quantity_returned must be greater than 0 for sale_item_id ${saleItemId}`);
       }
-      if (qtyReturned > available) {
+      if (qtyReturned > available + 1e-9) {
         throw new ApiError(
           409,
           `quantity_returned (${qtyReturned}) exceeds returnable quantity (${available}) for sale_item_id ${saleItemId}`
         );
       }
-      totalReturned += Number(item.subtotal_returned);
+      requestedQty.set(saleItemId, (requestedQty.get(saleItemId) ?? 0) + qtyReturned);
+      const unitPrice = roundMoney5(Number(saleItem.unit_price) * discountFactor);
+      const subtotal = roundMoney5(unitPrice * qtyReturned);
+      totalReturned = roundMoney5(totalReturned + subtotal);
+      normalizedItems.push({ saleItemId, productId: Number(saleItem.product_id), qtyReturned, unitPrice, subtotal, restock: item.restock !== false });
+    }
+    if (alreadyReturnedAmount + totalReturned > Number(sale.total) + 0.01) {
+      throw new ApiError(409, `El monto a devolver excede lo cobrado en la venta (disponible: ${Math.max(Number(sale.total) - alreadyReturnedAmount, 0).toFixed(2)})`);
     }
 
     const isManager = isManagerRole(normalizedRole);
     const status = isManager ? "approved" : "pending";
     const authorizedBy = isManager ? actor.id : null;
-    const authorizedAt = isManager ? new Date() : null;
 
+    // authorized_at uses NOW() (session TZ = CDMX, see db/pool.js) so the cut lands on the business day.
     const { rows: returnRows } = await client.query(
       `INSERT INTO returns
          (sale_id, business_id, return_reason, resolution_type, total_returned,
           status, initiated_by, authorized_by, authorized_at, notes)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9::boolean THEN NOW() END, $10)
        RETURNING *`,
       [
         saleId,
@@ -181,38 +212,29 @@ async function createReturn(saleId, body, actor) {
         status,
         actor.id,
         authorizedBy,
-        authorizedAt,
+        isManager,
         notes ?? null
       ]
     );
     const returnRecord = returnRows[0];
 
-    for (const item of items) {
+    for (const item of normalizedItems) {
       await client.query(
         `INSERT INTO return_items
            (return_id, sale_item_id, product_id, business_id,
             quantity_returned, unit_price, subtotal_returned, restock)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [
-          returnRecord.id,
-          Number(item.sale_item_id),
-          Number(item.product_id),
-          businessId,
-          Number(item.quantity_returned),
-          Number(item.unit_price),
-          Number(item.subtotal_returned),
-          item.restock !== false
-        ]
+        [returnRecord.id, item.saleItemId, item.productId, businessId, item.qtyReturned, item.unitPrice, item.subtotal, item.restock]
       );
     }
 
     if (status === "approved") {
-      for (const item of items) {
-        if (item.restock !== false) {
+      for (const item of normalizedItems) {
+        if (item.restock) {
           await client.query(
             `UPDATE products SET stock = stock + $1, updated_at = NOW()
              WHERE id = $2 AND business_id = $3`,
-            [Number(item.quantity_returned), Number(item.product_id), businessId]
+            [item.qtyReturned, item.productId, businessId]
           );
         }
       }
@@ -234,6 +256,7 @@ async function createReturn(saleId, body, actor) {
     }
 
     await client.query("COMMIT");
+    if (status === "approved") await recomputeDailyCut(getMexicoCityDate(), actor);
     return fetchReturnWithItems(client, returnRecord.id, businessId);
   } catch (err) {
     await client.query("ROLLBACK");
@@ -298,6 +321,7 @@ async function approveReturn(returnId, actor) {
     }
 
     await client.query("COMMIT");
+    await recomputeDailyCut(getMexicoCityDate(), actor);
     return fetchReturnWithItems(client, returnId, businessId);
   } catch (err) {
     await client.query("ROLLBACK");

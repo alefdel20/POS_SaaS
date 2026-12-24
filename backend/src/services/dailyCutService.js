@@ -38,10 +38,22 @@ const CUT_METRICS_CTE_SQL = `
       CASE WHEN sales.sale_type = 'invoice' THEN 1 ELSE 0 END AS invoice_count,
       CASE WHEN sales.sale_type = 'ticket' THEN 1 ELSE 0 END AS ticket_count,
       CASE WHEN sales.sale_type = 'invoice' AND sales.stamp_status = 'consumed' THEN 1 ELSE 0 END AS timbres_usados,
-      COALESCE(NULLIF(sales.stamp_snapshot->>'available_after', '')::NUMERIC, company_profiles.stamps_available::NUMERIC) AS timbres_restantes
+      COALESCE(NULLIF(sales.stamp_snapshot->>'available_after', '')::NUMERIC, company_profiles.stamps_available::NUMERIC) AS timbres_restantes,
+      split.has_split,
+      split.card_amount AS split_card_amount,
+      split.transfer_amount AS split_transfer_amount
     FROM sales
     INNER JOIN users ON users.id = sales.user_id AND users.business_id = sales.business_id
     LEFT JOIN company_profiles ON company_profiles.id = sales.company_profile_id AND company_profiles.business_id = sales.business_id
+    -- Restaurant sales paid with several methods: card/transfer at their amount, cash takes the rest (change is cash).
+    LEFT JOIN LATERAL (
+      SELECT
+        COUNT(*) > 0 AS has_split,
+        COALESCE(SUM(rp.amount) FILTER (WHERE rp.payment_method = 'card'), 0) AS card_amount,
+        COALESCE(SUM(rp.amount) FILTER (WHERE rp.payment_method = 'transfer'), 0) AS transfer_amount
+      FROM restaurant_payments rp
+      WHERE rp.sale_id = sales.id AND rp.business_id = sales.business_id
+    ) split ON TRUE
     WHERE sales.business_id = $1
       AND ${VALID_SALE_STATUS_SQL}
   ),
@@ -58,6 +70,28 @@ const CUT_METRICS_CTE_SQL = `
     WHERE p.business_id = $1
       AND v.payment_method = 'credit'
       AND ${VALID_CREDIT_SALE_STATUS_SQL}
+  ),
+  return_rows AS (
+    -- Approved cash refunds: subtract on the approval day, always from cash (credit sales cannot be refunded in cash).
+    SELECT
+      returns.authorized_at::date AS cut_date,
+      returns.initiated_by AS sale_user_id,
+      users.full_name AS cashier_name,
+      GREATEST(COALESCE(returns.total_returned, 0), 0) AS refund_amount,
+      COALESCE((
+        SELECT SUM(ri.quantity_returned * COALESCE(si.unit_cost, 0))
+        FROM return_items ri
+        INNER JOIN sale_items si ON si.id = ri.sale_item_id AND si.business_id = ri.business_id
+        WHERE ri.return_id = returns.id AND ri.restock = TRUE
+      ), 0) AS restocked_cost
+    FROM returns
+    INNER JOIN sales ON sales.id = returns.sale_id AND sales.business_id = returns.business_id
+    LEFT JOIN users ON users.id = returns.initiated_by AND users.business_id = returns.business_id
+    WHERE returns.business_id = $1
+      AND returns.status = 'approved'
+      AND returns.resolution_type = 'refund_cash'
+      AND returns.authorized_at IS NOT NULL
+      AND ${VALID_SALE_STATUS_SQL}
   ),
   restock_rows AS (
     SELECT
@@ -84,17 +118,27 @@ const CUT_METRICS_CTE_SQL = `
       sale_rows.sale_user_id,
       sale_rows.cashier_name,
       CASE
+        WHEN sale_rows.has_split THEN GREATEST(sale_rows.sale_total - sale_rows.split_card_amount - sale_rows.split_transfer_amount, 0)
         -- shortcut: sales.initial_payment has no payment method, assumed cash; needs its own column to split.
         WHEN sale_rows.payment_method = 'credit' THEN sale_rows.initial_payment_amount
         WHEN sale_rows.payment_method = 'cash' THEN sale_rows.sale_total
         ELSE 0
       END AS cash_real_component,
       CASE
+        WHEN sale_rows.has_split THEN GREATEST(sale_rows.sale_total - sale_rows.split_card_amount - sale_rows.split_transfer_amount, 0)
         WHEN sale_rows.payment_method = 'cash' THEN sale_rows.sale_total
         ELSE 0
       END AS cash_total_component,
-      CASE WHEN sale_rows.payment_method = 'card' THEN sale_rows.sale_total ELSE 0 END AS card_total_component,
-      CASE WHEN sale_rows.payment_method = 'transfer' THEN sale_rows.sale_total ELSE 0 END AS transfer_total_component,
+      CASE
+        WHEN sale_rows.has_split THEN sale_rows.split_card_amount
+        WHEN sale_rows.payment_method = 'card' THEN sale_rows.sale_total
+        ELSE 0
+      END AS card_total_component,
+      CASE
+        WHEN sale_rows.has_split THEN sale_rows.split_transfer_amount
+        WHEN sale_rows.payment_method = 'transfer' THEN sale_rows.sale_total
+        ELSE 0
+      END AS transfer_total_component,
       CASE
         WHEN sale_rows.payment_method = 'credit'
           THEN GREATEST(sale_rows.sale_total - sale_rows.initial_payment_amount, 0)
@@ -230,6 +274,27 @@ const CUT_METRICS_CTE_SQL = `
       0::INTEGER AS timbres_usados,
       NULL::NUMERIC AS timbres_restantes
     FROM restock_rows
+    UNION ALL
+    SELECT
+      return_rows.cut_date,
+      return_rows.sale_user_id,
+      return_rows.cashier_name,
+      -return_rows.refund_amount AS cash_real_component,
+      -return_rows.refund_amount AS cash_total_component,
+      0::NUMERIC AS card_total_component,
+      0::NUMERIC AS transfer_total_component,
+      0::NUMERIC AS credit_generated_component,
+      0::NUMERIC AS credit_collected_component,
+      -return_rows.refund_amount AS net_sale_component,
+      0::INTEGER AS invoice_count,
+      0::INTEGER AS ticket_count,
+      -(return_rows.refund_amount - return_rows.restocked_cost) AS gross_profit_component,
+      -return_rows.refund_amount AS gross_sales_component,
+      0::NUMERIC AS inventory_restock_component,
+      0::NUMERIC AS expense_component,
+      0::INTEGER AS timbres_usados,
+      NULL::NUMERIC AS timbres_restantes
+    FROM return_rows
     UNION ALL
     SELECT
       expense_rows.cut_date,

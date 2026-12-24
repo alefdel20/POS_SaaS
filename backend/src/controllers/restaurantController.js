@@ -35,9 +35,10 @@ const orderValidation = [
 
 const addItemsValidation = [
   body("items").isArray({ min: 1 }).withMessage("items must be a non-empty array"),
-  body("items.*.product_id").optional({ nullable: true }).isInt({ min: 1 }),
-  body("items.*.product_name").trim().notEmpty().withMessage("product_name is required for each item"),
-  body("items.*.product_price").isFloat({ gt: 0 }).withMessage("product_price must be a positive number"),
+  body("items.*.product_id").isInt({ min: 1 }).withMessage("product_id is required for each item"),
+  // product_name/product_price are still sent by the UI but ignored: the server reads them from the catalog.
+  body("items.*.product_name").optional({ nullable: true }).trim(),
+  body("items.*.product_price").optional({ nullable: true }),
   body("items.*.quantity").optional().isInt({ min: 1 }),
   body("items.*.notes").optional({ nullable: true }).trim(),
   validateRequest
@@ -45,7 +46,7 @@ const addItemsValidation = [
 
 const closeOrderValidation = [
   body("payments").isArray({ min: 1 }).withMessage("payments must be a non-empty array"),
-  body("payments.*.payment_method").trim().notEmpty().withMessage("payment_method is required"),
+  body("payments.*.payment_method").isIn(["cash", "card", "transfer"]).withMessage("payment_method must be cash, card or transfer"),
   body("payments.*.amount").isFloat({ gt: 0 }).withMessage("amount must be a positive number"),
   body("payments.*.tip_amount").optional().isFloat({ min: 0 }),
   body("payments.*.diner_number").optional({ nullable: true }).isInt({ min: 1 }),
@@ -296,7 +297,14 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
       [orderId, businessId]
     );
     const alreadyPaid = parseFloat(existing[0].paid);
-    const newAmount = parseFloat(amount);
+    const remainingBalance = Math.max(Math.round((orderTotalVal - alreadyPaid) * 100) / 100, 0);
+    // Each part must fit the remaining balance, so the payments of the sale add up to its total.
+    // Up to $0.10 over is cent rounding of equal parts (200/3 -> 3 x 66.67): record only what was owed.
+    if (parseFloat(amount) > remainingBalance + 0.10) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: `El pago excede el saldo pendiente ($${remainingBalance.toFixed(2)})` });
+    }
+    const newAmount = Math.min(parseFloat(amount), remainingBalance);
     newTotal = alreadyPaid + newAmount;
 
     await client.query(
@@ -306,7 +314,7 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
       [businessId, orderId, method, newAmount, actorId]
     );
 
-    if (newTotal >= orderTotalVal) {
+    if (newTotal >= orderTotalVal - 0.005) {
       await client.query(
         `UPDATE restaurant_orders
          SET status = 'paid', closed_at = NOW(), closed_by = $3, total_amount = $4, updated_at = NOW()
@@ -339,6 +347,11 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
         ]
       );
       const saleId = saleRows[0].id;
+
+      await client.query(
+        `UPDATE restaurant_payments SET sale_id = $3 WHERE business_id = $1 AND order_id = $2`,
+        [businessId, orderId, saleId]
+      );
 
       const { rows: orderItems } = await client.query(
         `SELECT product_name, product_price, quantity, product_id

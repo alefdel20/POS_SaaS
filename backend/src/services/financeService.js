@@ -340,6 +340,22 @@ async function getDashboard(actor) {
        WHERE business_id = $1 AND sale_date >= $2::date - INTERVAL '30 days'
          AND ${VALID_SALE_STATUS_SQL}
      ),
+     -- Approved cash refunds reduce revenue on their approval day; restocked units give their cost back.
+     returns_totals AS (
+       SELECT
+         COALESCE(SUM(r.total_returned), 0) AS reembolsos,
+         COALESCE(SUM((
+           SELECT SUM(ri.quantity_returned * COALESCE(si.unit_cost, 0))
+           FROM return_items ri
+           INNER JOIN sale_items si ON si.id = ri.sale_item_id AND si.business_id = ri.business_id
+           WHERE ri.return_id = r.id AND ri.restock = TRUE
+         )), 0) AS costo_reingresado
+       FROM returns r
+       INNER JOIN sales ON sales.id = r.sale_id AND sales.business_id = r.business_id
+       WHERE r.business_id = $1 AND r.status = 'approved' AND r.resolution_type = 'refund_cash'
+         AND r.authorized_at >= $2::date - INTERVAL '30 days'
+         AND COALESCE(sales.status, 'completed') <> 'cancelled'
+     ),
      expenses_totals AS (
        SELECT COALESCE(SUM(amount), 0) AS gastos
        FROM expenses
@@ -352,11 +368,11 @@ async function getDashboard(actor) {
        ORDER BY id DESC
        LIMIT 1
      )
-     SELECT sales_totals.ingresos, expenses_totals.gastos,
-            sales_totals.ingresos - sales_totals.costo AS utilidad_bruta,
-            (sales_totals.ingresos - sales_totals.costo) - expenses_totals.gastos AS utilidad_neta,
+     SELECT sales_totals.ingresos - returns_totals.reembolsos AS ingresos, expenses_totals.gastos,
+            (sales_totals.ingresos - returns_totals.reembolsos) - (sales_totals.costo - returns_totals.costo_reingresado) AS utilidad_bruta,
+            ((sales_totals.ingresos - returns_totals.reembolsos) - (sales_totals.costo - returns_totals.costo_reingresado)) - expenses_totals.gastos AS utilidad_neta,
             COALESCE(owner_balance.deuda_dueno, 0) AS deuda_dueno
-     FROM sales_totals, expenses_totals
+     FROM sales_totals, returns_totals, expenses_totals
      LEFT JOIN owner_balance ON TRUE`,
     [businessId, today]
   );

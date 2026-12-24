@@ -90,6 +90,8 @@ const loginLimiter = rateLimit({
   max: 10,
   // ipKeyGenerator groups an IPv6 client's /56 so rotating addresses cannot bypass the limit.
   keyGenerator: (req) => `${ipKeyGenerator(req.ip)}-${req.body?.identifier || "unknown"}`,
+  // /me has its own per-user limiter (authRoutes); here it would share one IP-wide bucket.
+  skip: (req) => req.method === "GET" && req.path === "/me",
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Demasiados intentos de inicio de sesión. Por favor intenta más tarde." }

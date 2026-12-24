@@ -5,7 +5,6 @@ import { Header } from "../components/Header";
 import { Sidebar } from "../components/Sidebar";
 import { HotkeysOverlay } from "../components/HotkeysOverlay";
 import { OnboardingTour, type OnboardingTourHandle } from "../components/OnboardingTour";
-import { WhatsNewModal } from "../components/WhatsNewModal";
 import { useAuth } from "../context/AuthContext";
 import { useHotkeys } from "../hooks/useHotkeys";
 import { isBundleSkipped } from "../services/storage";
@@ -147,7 +146,6 @@ export function AppLayout() {
         </main>
       </div>
       {user ? <OnboardingTour autoStart={shouldAutoStart} ref={tourRef} /> : null}
-      <WhatsNewModal />
       <HotkeysOverlay visible={showOverlay} />
     </div>
   );

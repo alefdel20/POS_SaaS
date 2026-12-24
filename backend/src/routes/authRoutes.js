@@ -1,7 +1,7 @@
 const express = require("express");
 const controller = require("../controllers/authController");
 const { requireAuth, requireRole } = require("../middleware/authMiddleware");
-const { passwordResetLimiter } = require("../middleware/rateLimiters");
+const { passwordResetLimiter, authMeLimiter } = require("../middleware/rateLimiters");
 
 const router = express.Router();
 
@@ -13,7 +13,7 @@ router.post(
   controller.registerBusinessValidation,
   controller.registerBusiness
 );
-router.get("/me", requireAuth, controller.me);
+router.get("/me", requireAuth, authMeLimiter, controller.me);
 router.post("/change-password", requireAuth, controller.changePasswordValidation, controller.changePassword);
 router.post("/forgot-password", passwordResetLimiter, controller.forgotPasswordValidation, controller.forgotPassword);
 router.post("/reset-password", passwordResetLimiter, controller.resetPasswordValidation, controller.resetPassword);

@@ -404,11 +404,28 @@ async function addItemsToOrder(businessId, orderId, items, actorId, role = null)
 
     const inserted = [];
     for (const item of items) {
-      const modifiers = Array.isArray(item.modifiers) ? item.modifiers : [];
+      // Price, name and modifier deltas come from the catalog, never from the client.
+      const { rows: productRows } = await client.query(
+        `SELECT id, name, price FROM products
+         WHERE business_id = $1 AND id = $2 AND is_active = TRUE AND status = 'activo'`,
+        [businessId, Number(item.product_id)]
+      );
+      if (!productRows.length) throw new ApiError(404, "Product not found");
+      const product = productRows[0];
+
+      const modifierIds = (Array.isArray(item.modifiers) ? item.modifiers : []).map((m) => Number(m.id));
+      const { rows: modifiers } = modifierIds.length
+        ? await client.query(
+            `SELECT id, name, price_delta FROM restaurant_modifiers
+             WHERE business_id = $1 AND is_active = TRUE AND id = ANY($2::int[])`,
+            [businessId, modifierIds]
+          )
+        : { rows: [] };
+      if (modifiers.length !== new Set(modifierIds).size) throw new ApiError(404, "Modifier not found");
       const modifiersDelta = modifiers.reduce(
         (sum, m) => sum + parseFloat(m.price_delta || 0), 0
       );
-      const finalPrice = parseFloat(item.product_price) + modifiersDelta;
+      const finalPrice = parseFloat(product.price) + modifiersDelta;
 
       const { rows } = await client.query(
         `INSERT INTO restaurant_order_items
@@ -418,8 +435,8 @@ async function addItemsToOrder(businessId, orderId, items, actorId, role = null)
         [
           businessId,
           orderId,
-          item.product_id || null,
-          item.product_name,
+          product.id,
+          product.name,
           finalPrice,
           item.quantity || 1,
           item.notes || null,
@@ -576,7 +593,21 @@ async function closeOrder(businessId, orderId, payments, actorId, role, actor) {
     );
     const orderTotal = Number(totals[0].total);
 
-    const paymentsTotal = payments.reduce((sum, p) => sum + Number(p.amount), 0);
+    // Earlier partial (split) payments of this order count too.
+    const { rows: priorRows } = await client.query(
+      `SELECT COALESCE(SUM(amount), 0) AS paid,
+              COALESCE(SUM(amount) FILTER (WHERE payment_method <> 'cash'), 0) AS non_cash
+       FROM restaurant_payments WHERE business_id = $1 AND order_id = $2`,
+      [businessId, orderId]
+    );
+    const paymentsTotal = Number(priorRows[0].paid) + payments.reduce((sum, p) => sum + Number(p.amount), 0);
+    // Card/transfer are charged exactly; only cash may exceed (change), so the cut can take cash = total - non-cash.
+    const nonCashTotal = Number(priorRows[0].non_cash) + payments
+      .filter((p) => p.payment_method !== "cash")
+      .reduce((sum, p) => sum + Number(p.amount), 0);
+    if (nonCashTotal > orderTotal + 0.005) {
+      throw new ApiError(400, "Los pagos con tarjeta o transferencia no pueden exceder el total de la cuenta");
+    }
     if (paymentsTotal < orderTotal) {
       throw new ApiError(
         400,
@@ -651,6 +682,11 @@ async function closeOrder(businessId, orderId, payments, actorId, role, actor) {
       ]
     );
     const saleId = saleRows[0].id;
+
+    await client.query(
+      `UPDATE restaurant_payments SET sale_id = $3 WHERE business_id = $1 AND order_id = $2`,
+      [businessId, orderId, saleId]
+    );
 
     // ── Insertar sale_items desde los ítems de la comanda ──
     const { rows: orderItems } = await client.query(
