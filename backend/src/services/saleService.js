@@ -1077,6 +1077,18 @@ async function cancelSale(saleId, reason, actor) {
       throw new ApiError(409, "Sale already has credit payments and cannot be cancelled");
     }
 
+    // Returned units already went back to stock (or will on approval); cancelling would add them twice.
+    const { rows: returnRows } = await client.query(
+      `SELECT status FROM returns
+       WHERE sale_id = $1 AND business_id = $2 AND status IN ('approved', 'pending')`,
+      [saleId, businessId]
+    );
+    if (returnRows.length > 0) {
+      throw new ApiError(409, returnRows.some((row) => row.status === "pending")
+        ? "La venta tiene una devolución pendiente. Apruébala o recházala antes de cancelar."
+        : "La venta ya tiene devoluciones y no se puede cancelar. Registra la devolución de los productos restantes.");
+    }
+
     const { rows: itemRows } = await client.query(
       `SELECT id, product_id, quantity, unidad_de_venta
        FROM sale_items

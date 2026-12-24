@@ -510,13 +510,13 @@ async function getHourlySales(date, actor) {
   const cutDate = normalizeBusinessDate(date, getLocalIsoDate());
   const { rows } = await pool.query(
     `SELECT
-       EXTRACT(HOUR FROM sales.sale_date)::int AS hour,
+       EXTRACT(HOUR FROM sales.sale_time)::int AS hour,
        COALESCE(SUM(GREATEST(COALESCE(sales.total, 0), 0)), 0) AS total
      FROM sales
      WHERE sales.business_id = $1
        AND sales.sale_date::date = $2::date
        AND ${VALID_SALE_STATUS_SQL}
-     GROUP BY EXTRACT(HOUR FROM sales.sale_date)`,
+     GROUP BY EXTRACT(HOUR FROM sales.sale_time)`,
     [businessId, cutDate]
   );
   const totalsByHour = new Map(rows.map((row) => [Number(row.hour), Number(row.total)]));

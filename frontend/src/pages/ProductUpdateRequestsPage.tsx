@@ -212,7 +212,7 @@ export function ProductUpdateRequestsPage() {
     const requestedStock = form.requested_stock.trim() === "" ? undefined : Number(form.requested_stock);
 
     if (requestedStock === undefined) {
-      setError("Debes capturar el nuevo stock solicitado");
+      setError("Debes capturar la cantidad a agregar");
       return;
     }
 
@@ -298,7 +298,7 @@ export function ProductUpdateRequestsPage() {
               {products.map((product) => <option key={product.id} value={buildProductSearchLabel(product)} />)}
             </datalist>
             <label>
-              Nuevo stock actual
+              Cantidad a agregar
               <input
                 min="0"
                 step="0.001"
@@ -313,6 +313,9 @@ export function ProductUpdateRequestsPage() {
                 <p><strong>SKU:</strong> {selectedProduct.sku}</p>
                 <p><strong>Precio actual:</strong> {currency(selectedProduct.price)}</p>
                 <p><strong>Stock actual:</strong> {selectedProduct.stock}</p>
+                {Number(form.requested_stock) > 0 ? (
+                  <p>Quedará en {Number((Number(selectedProduct.stock) + Number(form.requested_stock)).toFixed(3))}</p>
+                ) : null}
               </div>
             ) : null}
             <label className="form-span-2">

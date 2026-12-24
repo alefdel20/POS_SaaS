@@ -146,12 +146,15 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
   }
 
   function handleOpenReturnModal() {
+    // Same rule as returnService.createReturn: line prices are pre cart-discount, refunds use what was actually paid.
+    const saleSubtotal = Number(saleDetail.subtotal);
+    const discountFactor = saleSubtotal > 0 ? Math.min(Number(saleDetail.total) / saleSubtotal, 1) : 1;
     setReturnItems(
       saleDetail.items.map((item) => ({
         sale_item_id: item.id,
         product_id: item.product_id,
         quantity_returned: 0,
-        unit_price: item.unit_price,
+        unit_price: Math.round(Number(item.unit_price) * discountFactor * 100000) / 100000,
         subtotal_returned: 0,
         restock: true
       }))
@@ -182,13 +185,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
 
   function handleReturnRestockChange(saleItemId: number, restock: boolean) {
     setReturnItems((prev) =>
-      prev.map((item) => {
-        if (item.sale_item_id !== saleItemId) return item;
-        const subtotal = restock
-          ? Math.round(item.quantity_returned * item.unit_price * 100000) / 100000
-          : 0;
-        return { ...item, restock, subtotal_returned: subtotal };
-      })
+      prev.map((item) => (item.sale_item_id === saleItemId ? { ...item, restock } : item))
     );
   }
 
@@ -386,7 +383,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
                       <tr key={item.id}>
                         <td>{item.product_name}</td>
                         <td>{item.quantity}</td>
-                        <td>{currency(item.unit_price)}</td>
+                        <td>{currency(ri.unit_price)}</td>
                         <td>
                           <input
                             type="number"

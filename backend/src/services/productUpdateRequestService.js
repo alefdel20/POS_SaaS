@@ -475,7 +475,7 @@ async function createProductUpdateRequest(payload, actor) {
   const resultingStock = requestedStock === null ? Number(currentProduct.stock) : Number(currentProduct.stock) + Number(requestedStock);
   const beforeSnapshot = buildProductSnapshot(currentProduct);
   const afterSnapshot = buildAfterSnapshot(currentProduct, {
-    price: requestedPrice ?? currentProduct.price,
+    price: requestedPrice ?? Number(currentProduct.price),
     stock: resultingStock
   });
   const changedFields = computeChangedFields(beforeSnapshot, afterSnapshot);
@@ -784,10 +784,14 @@ async function reviewProductUpdateRequest(id, payload, actor) {
         throw new ApiError(409, "Request is stale because the product price changed after it was submitted");
       }
 
-      const afterSnapshot = currentRequest.after_snapshot || {};
-      const nextPrice = afterSnapshot.price === undefined || afterSnapshot.price === null
-        ? (currentRequest.requested_price === null ? Number(currentProduct.price) : Number(currentRequest.requested_price))
-        : Number(afterSnapshot.price);
+      // Only what was requested: the rest of the snapshot is stale and would undo later edits to the product.
+      const requestedSnapshot = currentRequest.after_snapshot || {};
+      const changedFields = currentRequest.changed_fields?.length
+        ? currentRequest.changed_fields
+        : computeChangedFields(currentRequest.before_snapshot, requestedSnapshot);
+      const afterSnapshot = Object.fromEntries(changedFields.map((field) => [field, requestedSnapshot[field]]));
+      // Not from changed_fields: older stock requests list "price" there without having asked for it.
+      const nextPrice = Number(currentRequest.requested_price ?? currentProduct.price);
       const nextStock = currentRequest.requested_stock !== null
         ? Number(currentProduct.stock) + Number(currentRequest.requested_stock)
         : Number(currentProduct.stock);
