@@ -21,10 +21,14 @@ const createReturnValidation = [
   body("items.*.subtotal_returned").optional({ nullable: true }),
   body("items.*.restock").optional().isBoolean(),
   body("exchange_items").optional().isArray(),
-  body("exchange_items.*.product_id").optional().isInt({ min: 1 }),
-  body("exchange_items.*.quantity").optional().isFloat({ min: 0.001 }),
+  body("exchange_items.*.product_id").isInt({ min: 1 }),
+  body("exchange_items.*.quantity").isFloat({ min: 0.001 }),
+  // unit_price/subtotal are still sent by the UI but ignored: the price comes from the product.
   body("exchange_items.*.unit_price").optional().isFloat({ min: 0 }),
   body("exchange_items.*.subtotal").optional().isFloat({ min: 0 }),
+  // Checked against the server's own amount, never stored.
+  body("exchange_difference").optional({ nullable: true }).isFloat(),
+  body("exchange_difference_payment_method").optional({ nullable: true }).isIn(["cash", "card", "transfer"]),
   validateRequest
 ];
 

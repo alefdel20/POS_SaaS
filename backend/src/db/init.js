@@ -1,12 +1,13 @@
 const crypto = require("crypto");
 const pool = require("./pool");
+const { seedVeterinaryConsultationProduct } = require("../services/initialCatalogSeedService");
 
 const POS_TYPES = ["Tlapaleria", "Tienda", "Farmacia", "Veterinaria", "Papeleria", "Dentista", "FarmaciaConsultorio", "ClinicaChica", "Otro", "Restaurante"];
 const SEED_BUSINESS = { name: "Negocio Semilla", slug: "default" };
 // IMPORTANTE: incrementar este marcador cada vez que se edite el DDL de este archivo. Se guarda en
 // schema_meta al terminar la migracion; si coincide al arrancar, ensureDatabaseCompatibility() no
 // ejecuta DDL. Sin el incremento, los cambios nuevos de esquema NO se aplican en BDs ya migradas.
-const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-24 RESTAURANT-PAYMENTS-IDEMPOTENCY-1 ===";
+const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-24 RETURNS-EXCHANGE-DIFFERENCE-1 ===";
 // Clave fija (bigint, forma de un solo argumento) del advisory lock que serializa la migracion entre
 // instancias. Los demas advisory locks del backend usan la forma (int, int), que en Postgres es un
 // espacio de claves distinto, asi que no colisionan. No cambiar: todas las instancias deben usar la misma.
@@ -425,6 +426,10 @@ async function ensureSchema(client) {
       subtotal    NUMERIC(14,5) NOT NULL,
       created_at  TIMESTAMP DEFAULT NOW()
     )`,
+    // Diferencia cobrada o regresada en un cambio (migracion 67). NULL en los cambios anteriores.
+    "ALTER TABLE returns ADD COLUMN IF NOT EXISTS exchange_difference NUMERIC(14, 5)",
+    "ALTER TABLE returns ADD COLUMN IF NOT EXISTS exchange_difference_payment_method VARCHAR(20)",
+    "ALTER TABLE exchange_items ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(12, 5)",
 
     "ALTER TABLE product_suppliers ALTER COLUMN purchase_cost TYPE NUMERIC(12, 5)",
 
@@ -1924,16 +1929,18 @@ async function ensureConstraints(client) {
         WHEN LOWER(role) = 'admin' THEN 'admin'
         WHEN LOWER(role) = 'gerente' THEN 'gerente'
         WHEN LOWER(role) IN ('clinico', 'medico', 'veterinario') THEN 'clinico'
+        WHEN LOWER(role) IN ('cocina', 'kitchen') THEN 'cocina'
         WHEN LOWER(role) IN ('soporte', 'support') THEN 'soporte'
         ELSE 'cajero'
       END
       WHERE role IS NULL
-         OR LOWER(role) NOT IN ('superusuario', 'superadmin', 'admin', 'gerente', 'clinico', 'medico', 'veterinario', 'soporte', 'support', 'cajero', 'cashier', 'user')
+         OR LOWER(role) NOT IN ('superusuario', 'superadmin', 'admin', 'gerente', 'clinico', 'medico', 'veterinario', 'cocina', 'kitchen', 'soporte', 'support', 'cajero', 'cashier', 'user')
          OR role <> CASE
            WHEN LOWER(role) IN ('superusuario', 'superadmin') THEN 'superusuario'
            WHEN LOWER(role) = 'admin' THEN 'admin'
            WHEN LOWER(role) = 'gerente' THEN 'gerente'
            WHEN LOWER(role) IN ('clinico', 'medico', 'veterinario') THEN 'clinico'
+           WHEN LOWER(role) IN ('cocina', 'kitchen') THEN 'cocina'
            WHEN LOWER(role) IN ('soporte', 'support') THEN 'soporte'
            ELSE 'cajero'
          END;
@@ -4276,32 +4283,26 @@ async function ensureHealthcareCardexEntries(client) {
 }
 
 // Migration 58 — backfill producto-servicio "Consulta veterinaria" para
-// negocios pos_type = 'Veterinaria' ya existentes. Body copied verbatim from
-// infra/postgres/58-veterinary-consultation-service-product.sql (sin las
-// queries de verificacion, que no aplican al boot). Idempotente via
-// NOT EXISTS en (business_id, UPPER(sku)) — negocios nuevos ya reciben este
-// producto via initialCatalogSeedService.seedVeterinaryConsultationProduct(),
-// esto solo cubre a los que ya tenian su catalogo sembrado antes de ese
-// cambio.
+// negocios pos_type = 'Veterinaria' que no lo tengan. Usa la misma funcion que el
+// alta de negocios (genera un barcode unico por negocio: la columna es NOT NULL).
+// Idempotente: solo inserta donde falta el SKU, nunca toca productos existentes.
 async function ensureVeterinaryConsultationServiceProduct(client) {
-  await execQuery(
+  const { rows: businesses } = await execQuery(
     client,
     `
-    INSERT INTO products (
-      name, sku, category, description, price, cost_price, unidad_de_venta,
-      stock, stock_minimo, stock_maximo, status, catalog_type, is_active, business_id
-    )
-    SELECT
-      'Consulta veterinaria', 'SERV-CONSULTA', 'Servicios', '', 0, 0, 'pieza',
-      999999, 0, 0, 'activo', NULL, TRUE, b.id
+    SELECT b.id, b.pos_type
     FROM businesses b
     WHERE b.pos_type = 'Veterinaria'
       AND NOT EXISTS (
         SELECT 1 FROM products p
         WHERE p.business_id = b.id AND UPPER(p.sku) = 'SERV-CONSULTA'
       )
+    ORDER BY b.id
     `
   );
+  for (const business of businesses) {
+    await seedVeterinaryConsultationProduct(client, business);
+  }
 }
 
 async function ensureSupportUsers(client) {

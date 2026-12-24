@@ -72,24 +72,34 @@ const CUT_METRICS_CTE_SQL = `
       AND ${VALID_CREDIT_SALE_STATUS_SQL}
   ),
   return_rows AS (
-    -- Approved cash refunds: subtract on the approval day, always from cash (credit sales cannot be refunded in cash).
+    -- Approved on the approval day. Cash refunds subtract from cash; exchanges add what was charged with its
+    -- method or subtract what was handed back in cash. Exchanges before migration 67 have no difference: ignored.
     SELECT
       returns.authorized_at::date AS cut_date,
       returns.initiated_by AS sale_user_id,
       users.full_name AS cashier_name,
-      GREATEST(COALESCE(returns.total_returned, 0), 0) AS refund_amount,
+      CASE
+        WHEN returns.resolution_type = 'exchange' THEN returns.exchange_difference
+        ELSE -GREATEST(COALESCE(returns.total_returned, 0), 0)
+      END AS net_amount,
+      COALESCE(returns.exchange_difference_payment_method, 'cash') AS payment_method,
       COALESCE((
         SELECT SUM(ri.quantity_returned * COALESCE(si.unit_cost, 0))
         FROM return_items ri
         INNER JOIN sale_items si ON si.id = ri.sale_item_id AND si.business_id = ri.business_id
         WHERE ri.return_id = returns.id AND ri.restock = TRUE
-      ), 0) AS restocked_cost
+      ), 0) - COALESCE((
+        SELECT SUM(ei.quantity * COALESCE(ei.unit_cost, 0))
+        FROM exchange_items ei
+        WHERE ei.return_id = returns.id AND returns.resolution_type = 'exchange'
+      ), 0) AS recovered_cost
     FROM returns
     INNER JOIN sales ON sales.id = returns.sale_id AND sales.business_id = returns.business_id
     LEFT JOIN users ON users.id = returns.initiated_by AND users.business_id = returns.business_id
     WHERE returns.business_id = $1
       AND returns.status = 'approved'
-      AND returns.resolution_type = 'refund_cash'
+      AND (returns.resolution_type = 'refund_cash'
+        OR (returns.resolution_type = 'exchange' AND returns.exchange_difference IS NOT NULL))
       AND returns.authorized_at IS NOT NULL
       AND ${VALID_SALE_STATUS_SQL}
   ),
@@ -279,17 +289,17 @@ const CUT_METRICS_CTE_SQL = `
       return_rows.cut_date,
       return_rows.sale_user_id,
       return_rows.cashier_name,
-      -return_rows.refund_amount AS cash_real_component,
-      -return_rows.refund_amount AS cash_total_component,
-      0::NUMERIC AS card_total_component,
-      0::NUMERIC AS transfer_total_component,
+      CASE WHEN return_rows.payment_method = 'cash' THEN return_rows.net_amount ELSE 0 END AS cash_real_component,
+      CASE WHEN return_rows.payment_method = 'cash' THEN return_rows.net_amount ELSE 0 END AS cash_total_component,
+      CASE WHEN return_rows.payment_method = 'card' THEN return_rows.net_amount ELSE 0 END AS card_total_component,
+      CASE WHEN return_rows.payment_method = 'transfer' THEN return_rows.net_amount ELSE 0 END AS transfer_total_component,
       0::NUMERIC AS credit_generated_component,
       0::NUMERIC AS credit_collected_component,
-      -return_rows.refund_amount AS net_sale_component,
+      return_rows.net_amount AS net_sale_component,
       0::INTEGER AS invoice_count,
       0::INTEGER AS ticket_count,
-      -(return_rows.refund_amount - return_rows.restocked_cost) AS gross_profit_component,
-      -return_rows.refund_amount AS gross_sales_component,
+      (return_rows.net_amount + return_rows.recovered_cost) AS gross_profit_component,
+      return_rows.net_amount AS gross_sales_component,
       0::NUMERIC AS inventory_restock_component,
       0::NUMERIC AS expense_component,
       0::INTEGER AS timbres_usados,

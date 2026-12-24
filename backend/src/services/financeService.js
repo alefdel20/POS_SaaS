@@ -341,18 +341,24 @@ async function getDashboard(actor) {
          AND ${VALID_SALE_STATUS_SQL}
      ),
      -- Approved cash refunds reduce revenue on their approval day; restocked units give their cost back.
+     -- Exchanges count their difference and the cost of what was delivered (same rule as the daily cut).
      returns_totals AS (
        SELECT
-         COALESCE(SUM(r.total_returned), 0) AS reembolsos,
+         COALESCE(SUM(CASE WHEN r.resolution_type = 'exchange' THEN -r.exchange_difference ELSE r.total_returned END), 0) AS reembolsos,
          COALESCE(SUM((
            SELECT SUM(ri.quantity_returned * COALESCE(si.unit_cost, 0))
            FROM return_items ri
            INNER JOIN sale_items si ON si.id = ri.sale_item_id AND si.business_id = ri.business_id
            WHERE ri.return_id = r.id AND ri.restock = TRUE
+         )), 0) - COALESCE(SUM((
+           SELECT SUM(ei.quantity * COALESCE(ei.unit_cost, 0))
+           FROM exchange_items ei
+           WHERE ei.return_id = r.id AND r.resolution_type = 'exchange'
          )), 0) AS costo_reingresado
        FROM returns r
        INNER JOIN sales ON sales.id = r.sale_id AND sales.business_id = r.business_id
-       WHERE r.business_id = $1 AND r.status = 'approved' AND r.resolution_type = 'refund_cash'
+       WHERE r.business_id = $1 AND r.status = 'approved'
+         AND (r.resolution_type = 'refund_cash' OR (r.resolution_type = 'exchange' AND r.exchange_difference IS NOT NULL))
          AND r.authorized_at >= $2::date - INTERVAL '30 days'
          AND COALESCE(sales.status, 'completed') <> 'cancelled'
      ),

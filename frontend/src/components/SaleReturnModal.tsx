@@ -159,6 +159,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
         restock: true
       }))
     );
+    setError("");
     setReturnReason("");
     setReturnResolution("refund_cash");
     setExchangeCart([]);
@@ -348,7 +349,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
         </div>
       ) : null}
 
-      {error ? <p className="error-text">{error}</p> : null}
+      {error && !showReturnModal ? <p className="error-text">{error}</p> : null}
 
       {showReturnModal ? (
         <div className="modal-backdrop" role="presentation">
@@ -546,6 +547,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
                 )}
               </div>
             ) : null}
+            {error ? <p className="error-text" role="alert">{error}</p> : null}
             <div className="inline-actions modal-actions-end">
               <button className="button ghost" onClick={() => setShowReturnModal(false)} type="button">Cancelar</button>
               <button

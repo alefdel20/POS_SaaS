@@ -315,6 +315,7 @@ async function seedInitialCatalogsForExistingBusinesses() {
 
 module.exports = {
   POS_TYPES_WITH_GUIDED_BUNDLE,
+  seedVeterinaryConsultationProduct,
   seedInitialCatalogForBusiness,
   seedInitialCatalogInSavepoint,
   seedInitialCatalogsForExistingBusinesses
