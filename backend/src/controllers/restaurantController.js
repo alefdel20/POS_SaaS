@@ -47,6 +47,7 @@ const addItemsValidation = [
 
 const splitPaymentValidation = [
   body("idempotency_key").optional({ values: "falsy" }).isUUID(),
+  body("tip").optional({ nullable: true }).isFloat({ min: 0 }).withMessage("La propina debe ser un número mayor o igual a 0"),
   validateRequest
 ];
 
@@ -260,6 +261,7 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
   const orderId = Number(req.params.id);
   const actorId = req.user.id;
   const { amount, method, item_ids = [] } = req.body;
+  const tip = Number(req.body.tip || 0);
 
   if (!amount || parseFloat(amount) <= 0) {
     return res.status(400).json({ error: "El monto debe ser mayor a $0" });
@@ -270,7 +272,7 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
 
   const idempotencyKey = req.body.idempotency_key || null;
   const fingerprint = idempotencyKey
-    ? restaurantService.buildPaymentFingerprint(orderId, [{ payment_method: method, amount }])
+    ? restaurantService.buildPaymentFingerprint(orderId, [{ payment_method: method, amount, tip_amount: tip }])
     : null;
 
   const client = await pool.connect();
@@ -336,8 +338,8 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
     await client.query(
       `INSERT INTO restaurant_payments
          (business_id, order_id, payment_method, amount, tip_amount, diner_number, created_by, idempotency_key, idempotency_hash)
-       VALUES ($1, $2, $3, $4, 0, NULL, $5, $6, $7)`,
-      [businessId, orderId, method, newAmount, actorId, idempotencyKey, fingerprint]
+       VALUES ($1, $2, $3, $4, $8, NULL, $5, $6, $7)`,
+      [businessId, orderId, method, newAmount, actorId, idempotencyKey, fingerprint, tip]
     );
 
     if (newTotal >= orderTotalVal - 0.005) {

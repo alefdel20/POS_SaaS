@@ -18,6 +18,7 @@ function PaymentSummary({ label, payment }: { label?: string; payment: Restauran
     <div className="total-box">
       <span>{label ? `${label} · ` : ""}{getPaymentMethodLabel(payment.payment_method)} · {payment.paid_at} h</span>
       <strong>{currency(Number(payment.amount))}</strong>
+      {Number(payment.tip_amount) > 0 ? <span>Propina: {currency(Number(payment.tip_amount))}</span> : null}
     </div>
   );
 }

@@ -576,7 +576,7 @@ async function requestBill(businessId, orderId, actorId, role = null) {
   }
 }
 
-// Identifica "el mismo pago": cuenta, montos y metodos. La propina dividida no se guarda, asi que no cuenta.
+// Identifica "el mismo pago": cuenta, montos, metodos y propinas.
 function buildPaymentFingerprint(orderId, payments) {
   return createHash("sha256").update(JSON.stringify([
     Number(orderId),
@@ -588,7 +588,7 @@ function buildPaymentFingerprint(orderId, payments) {
 // asi dos peticiones simultaneas con la misma llave pasan una por una.
 async function findPaymentByIdempotencyKey(client, businessId, key, fingerprint) {
   const { rows } = await client.query(
-    `SELECT id, order_id, payment_method, amount, sale_id, idempotency_hash, to_char(created_at, 'HH24:MI') AS paid_at
+    `SELECT id, order_id, payment_method, amount, tip_amount, sale_id, idempotency_hash, to_char(created_at, 'HH24:MI') AS paid_at
      FROM restaurant_payments WHERE business_id = $1 AND idempotency_key = $2`,
     [businessId, key]
   );

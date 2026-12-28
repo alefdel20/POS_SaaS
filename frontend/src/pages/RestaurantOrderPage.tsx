@@ -76,6 +76,11 @@ interface SplitPart {
   tipAmount: number;
 }
 
+function calcPartTip(amount: number, mode: SplitPart["tipMode"], input: string): number {
+  const value = Math.max(0, parseFloat(input) || 0);
+  return parseFloat((mode === "percent" ? (amount * value) / 100 : value).toFixed(2));
+}
+
 // ─── Component ───────────────────────────────────────────────────────────────
 
 export function RestaurantOrderPage() {
@@ -442,6 +447,10 @@ export function RestaurantOrderPage() {
   }
 
   function toggleItemInPart(partId: number, itemId: number) {
+    const withItems = (part: SplitPart, itemIds: number[]): SplitPart => {
+      const amount = calcPartAmount(itemIds);
+      return { ...part, itemIds, amount, tipAmount: calcPartTip(amount, part.tipMode, part.tipInput) };
+    };
     setSplitParts((prev) =>
       prev.map((part) => {
         if (part.id === partId) {
@@ -449,10 +458,10 @@ export function RestaurantOrderPage() {
           const newItemIds = hasItem
             ? part.itemIds.filter((id) => id !== itemId)
             : [...part.itemIds, itemId];
-          return { ...part, itemIds: newItemIds, amount: calcPartAmount(newItemIds) };
+          return withItems(part, newItemIds);
         }
         const filtered = part.itemIds.filter((id) => id !== itemId);
-        return { ...part, itemIds: filtered, amount: calcPartAmount(filtered) };
+        return withItems(part, filtered);
       })
     );
   }
@@ -1199,7 +1208,7 @@ export function RestaurantOrderPage() {
                                 onClick={() => {
                                   const isActive = part.tipInput === String(pct);
                                   const newInput = isActive ? "" : String(pct);
-                                  const newTip = isActive ? 0 : parseFloat(((part.amount * pct) / 100).toFixed(2));
+                                  const newTip = calcPartTip(part.amount, "percent", newInput);
                                   setSplitParts((prev) =>
                                     prev.map((p) =>
                                       p.id === part.id
@@ -1220,11 +1229,7 @@ export function RestaurantOrderPage() {
                               value={part.tipInput}
                               onChange={(e) => {
                                 const val = e.target.value;
-                                const num = parseFloat(val) || 0;
-                                const newTip =
-                                  part.tipMode === "percent"
-                                    ? parseFloat(((part.amount * num) / 100).toFixed(2))
-                                    : parseFloat(num.toFixed(2));
+                                const newTip = calcPartTip(part.amount, part.tipMode, val);
                                 setSplitParts((prev) =>
                                   prev.map((p) =>
                                     p.id === part.id

@@ -50,6 +50,7 @@ export interface RestaurantPayment {
   id: number;
   payment_method: "cash" | "card" | "transfer";
   amount: number;
+  tip_amount?: number;
   paid_at: string;
 }
 
