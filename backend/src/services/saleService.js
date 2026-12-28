@@ -9,7 +9,7 @@ const { getMexicoCityDate, getMexicoCityTime } = require("../utils/timezone");
 const { createAdministrativeInvoiceFromSale } = require("./adminInvoiceService");
 const { saveAuditLog } = require("./auditLogService");
 const { emitActorAutomationEvent } = require("./automationEventService");
-const { canUseCreditCollections } = require("../utils/business");
+const { canUseCreditCollections, controlsStock } = require("../utils/business");
 const { findOrCreateClient } = require("./clientService");
 const { calculateKitPrice } = require("./kitService");
 // Fase 5, Parte B: dispensacion. syncPrescriptionToHealthcareOnUpdate is
@@ -1097,7 +1097,9 @@ async function cancelSale(saleId, reason, actor) {
       [saleId, businessId]
     );
 
-    for (const item of itemRows) {
+    // Restaurante no descuenta existencias al vender, asi que cancelar no las regresa.
+    const restoredItems = controlsStock(actor.pos_type) ? itemRows : [];
+    for (const item of restoredItems) {
       await client.query(
         `UPDATE products
          SET stock = stock + $1, updated_at = NOW()
@@ -1131,9 +1133,9 @@ async function cancelSale(saleId, reason, actor) {
       entidad_tipo: "sale",
       entidad_id: saleId,
       detalle_anterior: { entity: "sale", entity_id: saleId, snapshot: mapSaleRow(sale), version: 1 },
-      detalle_nuevo: { entity: "sale", entity_id: saleId, snapshot: mapSaleRow(updatedSale), restored_items: itemRows, version: 1 },
+      detalle_nuevo: { entity: "sale", entity_id: saleId, snapshot: mapSaleRow(updatedSale), restored_items: restoredItems, version: 1 },
       motivo: trimmedReason,
-      metadata: buildSaleAuditMetadata(actor, { restored_stock_items: itemRows.length })
+      metadata: buildSaleAuditMetadata(actor, { restored_stock_items: restoredItems.length })
     }, { client });
 
     await client.query("COMMIT");

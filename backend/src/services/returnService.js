@@ -5,6 +5,7 @@ const { normalizeRole } = require("../utils/roles");
 const { recomputeDailyCut } = require("./dailyCutService");
 const { getProductDetail } = require("./productService");
 const { getMexicoCityDate } = require("../utils/timezone");
+const { controlsStock } = require("../utils/business");
 
 const MANAGER_ROLES = new Set(["superusuario", "admin", "gerente"]);
 const CASHIER_ROLES = new Set(["cajero"]);
@@ -198,7 +199,7 @@ async function createReturn(saleId, body, actor) {
       const unitPrice = roundMoney5(Number(saleItem.unit_price) * discountFactor);
       const subtotal = roundMoney5(unitPrice * qtyReturned);
       totalReturned = roundMoney5(totalReturned + subtotal);
-      normalizedItems.push({ saleItemId, productId: Number(saleItem.product_id), qtyReturned, unitPrice, subtotal, restock: item.restock !== false });
+      normalizedItems.push({ saleItemId, productId: Number(saleItem.product_id), qtyReturned, unitPrice, subtotal, restock: item.restock !== false && controlsStock(actor.pos_type) });
     }
     if (alreadyReturnedAmount + totalReturned > Number(sale.total) + 0.01) {
       throw new ApiError(409, `El monto a devolver excede lo cobrado en la venta (disponible: ${Math.max(Number(sale.total) - alreadyReturnedAmount, 0).toFixed(2)})`);
@@ -330,7 +331,8 @@ async function approveReturn(returnId, actor) {
     );
 
     for (const item of itemRows) {
-      if (item.restock) {
+      // Las pendientes anteriores de Restaurante quedaron guardadas con restock = TRUE.
+      if (item.restock && controlsStock(actor.pos_type)) {
         await client.query(
           `UPDATE products SET stock = stock + $1, updated_at = NOW()
            WHERE id = $2 AND business_id = $3`,
