@@ -2923,14 +2923,16 @@ async function exportClinicalHistoryPdf(filters = {}, actor) {
   }
   document.moveDown();
   document.text(`Paciente: ${patient.name}`);
+  const isVet = actor?.pos_type === "Veterinaria";
   if (client) {
     document.text(`Cliente / Responsable: ${client.name}`);
     document.text(`Telefono cliente: ${client.phone || "-"}`);
     document.text(`Correo cliente: ${client.email || "-"}`);
-  } else {
+  } else if (isVet) {
     document.text("Cliente / Responsable: Sin responsable asignado");
+  } else {
+    document.text(`Telefono: ${patient.phone || "-"}`);
   }
-  const isVet = actor?.pos_type === "Veterinaria";
   if (isVet && (patient.species || patient.breed)) {
     document.text(`Especie / Raza: ${patient.species || "-"} / ${patient.breed || "-"}`);
   }
@@ -2999,7 +3001,7 @@ function resolvePrescriptionAccentColor(accentPalette) {
 
 function drawPrescriptionPatientInfo(document, { patient, prescription, isVet }) {
   document.text(`${isVet ? "Mascota" : "Paciente"}: ${patient.name}`);
-  document.text(`${isVet ? "Tutor" : "Responsable"}: ${patient.client_name || "-"}`);
+  if (isVet || patient.client_name) document.text(`${isVet ? "Tutor" : "Responsable"}: ${patient.client_name || "-"}`);
   document.text(`Fecha de emision: ${formatPrescriptionDateTime(prescription.created_at)}`);
   document.text(`Estado: ${prescription.status}`);
 }
@@ -3166,7 +3168,8 @@ function renderClassicPrescription(document, ctx) {
   }
 
   infoRow(isVet ? "Mascota:" : "Paciente:", patient.name || "-", "Peso:", patient.weight !== null && patient.weight !== undefined ? `${patient.weight} kg` : "-");
-  infoRow(isVet ? "Tutor:" : "Responsable:", patient.client_name || "-", "Temperatura:", temperature !== null && temperature !== undefined ? `${temperature} °C` : "-");
+  const showClient = isVet || patient.client_name;
+  infoRow(isVet ? "Tutor:" : showClient ? "Responsable:" : "", showClient ? patient.client_name || "-" : "", "Temperatura:", temperature !== null && temperature !== undefined ? `${temperature} °C` : "-");
   const phone = patient.client_phone || patient.phone || "-";
   if (isVet) {
     infoRow("Especie:", patient.species || "-", "Teléfono:", phone);
@@ -3355,7 +3358,7 @@ function renderCompactPrescription(document, ctx) {
   document.fontSize(9);
   document.text(`Negocio: ${business?.company_name || business?.fiscal_business_name || "-"}    Tel: ${business?.phone || "-"}    Correo: ${business?.email || "-"}`);
   document.text(`Medico: ${doctorName}${doctorLicense ? `    Cedula: ${doctorLicense}` : ""}`);
-  document.text(`${isVet ? "Mascota" : "Paciente"}: ${patient.name}    ${isVet ? "Tutor" : "Responsable"}: ${patient.client_name || "-"}    Fecha: ${formatPrescriptionDateTime(prescription.created_at)}    Estado: ${prescription.status}`);
+  document.text(`${isVet ? "Mascota" : "Paciente"}: ${patient.name}${isVet || patient.client_name ? `    ${isVet ? "Tutor" : "Responsable"}: ${patient.client_name || "-"}` : ""}    Fecha: ${formatPrescriptionDateTime(prescription.created_at)}    Estado: ${prescription.status}`);
   document.moveDown(0.5);
   document.text(`Historia clinica: ${prescription.historia_clinica || "-"}`);
   document.text(`Diagnostico: ${prescription.diagnosis || "-"}`);

@@ -205,7 +205,7 @@ export function CarnetPage() {
         {selectedPatient ? (
           <div className="info-card">
             <p><strong>Paciente:</strong> {selectedPatient.name}</p>
-            <p><strong>{humanPatientsOnly ? "Contacto" : "Cliente / tutor"}:</strong> {selectedPatient.client_name}</p>
+            {!humanPatientsOnly || selectedPatient.client_name ? <p><strong>{humanPatientsOnly ? "Contacto" : "Cliente / tutor"}:</strong> {selectedPatient.client_name}</p> : null}
             <p><strong>Estado:</strong> {selectedPatient.is_active ? "Activo" : "Inactivo"}</p>
             {showSpecies ? <p><strong>Especie / raza:</strong> {selectedPatient.species || "-"} / {selectedPatient.breed || "-"}</p> : null}
             <p><strong>Peso:</strong> {selectedPatient.weight ?? "-"}</p>
@@ -249,8 +249,8 @@ export function CarnetPage() {
 
             <div className="info-card compact-box">
               <h3>{humanPatientsOnly ? "Contacto" : "Propietario"}</h3>
-              <p><strong>Nombre:</strong> {selectedPatient.client_name || "-"}</p>
-              <p><strong>Telefono:</strong> {selectedPatient.client_phone || "-"}</p>
+              <p><strong>Nombre:</strong> {selectedPatient.client_name || (humanPatientsOnly ? selectedPatient.name : "-")}</p>
+              <p><strong>Telefono:</strong> {selectedPatient.client_phone || selectedPatient.phone || "-"}</p>
               <p><strong>Correo:</strong> {selectedPatient.client_email || "-"}</p>
             </div>
 

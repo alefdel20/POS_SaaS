@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import type { ClinicalClientSummary, ClinicalPatientSummary } from "../types";
+import { usesHumanPatientsOnly } from "../utils/pos";
 
 export type NameAutocompleteMeta = {
   client_id?: number | null;
@@ -80,6 +82,7 @@ export function NameAutocomplete({
   confirmedNewLabel,
   linkedLabel
 }: NameAutocompleteProps) {
+  const { user } = useAuth();
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [searching, setSearching] = useState(false);
   const [open, setOpen] = useState(false);
@@ -107,7 +110,7 @@ export function NameAutocomplete({
           setSuggestions(response.slice(0, 5).map((item) => {
             if (kind === "patient") {
               const patient = item as ClinicalPatientSummary;
-              const subtitleBase = patient.client_name || "Sin responsable";
+              const subtitleBase = patient.client_name || (usesHumanPatientsOnly(user?.pos_type) ? patient.phone || "Sin telefono" : "Sin responsable");
               return {
                 id: patient.id,
                 name: patient.name,

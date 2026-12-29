@@ -185,7 +185,7 @@ function buildOutOfCatalogPrescriptionItem(name: string, category: PrescriptionI
 function consultationToForm(consultation: ClinicalConsultation | null): ConsultationFormState {
   return {
     appointment_id: consultation?.appointment_id ? String(consultation.appointment_id) : "",
-    consultation_date: consultation?.consultation_date ? consultation.consultation_date.slice(0, 16) : "",
+    consultation_date: getMexicoCityDateTimeLocalValue(consultation?.consultation_date),
     motivo_consulta: consultation?.motivo_consulta || "",
     diagnostico: consultation?.diagnostico || "",
     tratamiento: consultation?.tratamiento || "",
@@ -1243,7 +1243,7 @@ export function MedicalConsultationsPage() {
             <thead>
               <tr>
                 <th>{patientLabel}</th>
-                <th>{humanPatientsOnly ? "Contacto" : clientLabel}</th>
+                {!humanPatientsOnly ? <th>{clientLabel}</th> : null}
                 <th>Fecha</th>
                 <th>Motivo</th>
                 <th>Receta</th>
@@ -1253,7 +1253,7 @@ export function MedicalConsultationsPage() {
               {visibleConsultations.map((consultation) => (
                 <tr className={consultation.id === selectedId ? "table-row-active" : ""} key={consultation.id} onClick={() => setSelectedId(consultation.id)}>
                   <td>{consultation.patient_name}</td>
-                  <td>{consultation.client_name}</td>
+                  {!humanPatientsOnly ? <td>{consultation.client_name}</td> : null}
                   <td>{shortDateTime(consultation.consultation_date)}</td>
                   <td>{consultation.motivo_consulta}</td>
                   <td>{consultation.has_prescription ? `${consultation.prescription_count || 0} receta(s)` : "Sin receta"}</td>
@@ -1426,7 +1426,7 @@ export function MedicalConsultationsPage() {
                       {detail.client_name || <AssignPatientResponsible onAssigned={() => loadDetail(detail.id)} patientId={detail.patient_id} token={token} />}
                     </p>
                   ) : null}
-                  <p><strong>Telefono:</strong> {detailPatient?.client_phone || "-"}</p>
+                  <p><strong>Telefono:</strong> {detailPatient?.client_phone || detailPatient?.phone || "-"}</p>
                   <p><strong>Correo:</strong> {detailPatient?.client_email || "-"}</p>
                   {showSpecies ? <p><strong>Especie / raza:</strong> {detail.species || detailPatient?.species || "-"} / {detail.breed || detailPatient?.breed || "-"}</p> : null}
                   <p><strong>Sexo:</strong> {getSexLabel(detailPatient?.sex, user?.pos_type)}</p>

@@ -29,7 +29,7 @@ export function PatientSearchPanel({ selectedPatientId, onSelectPatient }: Patie
     const term = patientSearch.trim().toLowerCase();
     if (!term) return patients;
     return patients.filter((patient) =>
-      `${patient.name} ${patient.client_name || ""} ${humanPatientsOnly ? `${patient.client_phone || ""} ${patient.client_email || ""}` : `${patient.species || ""} ${patient.breed || ""}`}`.toLowerCase().includes(term)
+      `${patient.name} ${patient.client_name || ""} ${humanPatientsOnly ? `${patient.phone || ""} ${patient.client_phone || ""} ${patient.client_email || ""}` : `${patient.species || ""} ${patient.breed || ""}`}`.toLowerCase().includes(term)
     );
   }, [humanPatientsOnly, patientSearch, patients]);
 
@@ -111,7 +111,7 @@ export function PatientSearchPanel({ selectedPatientId, onSelectPatient }: Patie
                     <td>{patient.name}</td>
                     {humanPatientsOnly ? (
                       <>
-                        <td>{patient.client_phone || "-"}</td>
+                        <td>{patient.client_phone || patient.phone || "-"}</td>
                         <td>{patient.consultation_count}</td>
                         <td>{patient.client_email || "-"}</td>
                       </>

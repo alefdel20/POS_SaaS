@@ -329,10 +329,12 @@ export function PatientsPage() {
             Teléfono
             <input type="tel" value={form.phone} onChange={(event) => setForm({ ...form, phone: event.target.value })} />
           </label>
-          <label>
-            Responsable
-            <input disabled value={detail?.client_name || "Sin responsable"} />
-          </label>
+          {!humanPatientsOnly ? (
+            <label>
+              Responsable
+              <input disabled value={detail?.client_name || "Sin responsable"} />
+            </label>
+          ) : null}
           {showSpecies ? (
             <>
               <label>
@@ -392,10 +394,12 @@ export function PatientsPage() {
           <>
             <div className="info-card">
               <p><strong>Paciente:</strong> {detail.name}</p>
-              <p>
-                <strong>Responsable:</strong>{" "}
-                {detail.client_name || <AssignPatientResponsible onAssigned={() => loadDetail(detail.id)} patientId={detail.id} token={token} />}
-              </p>
+              {!humanPatientsOnly || detail.client_name ? (
+                <p>
+                  <strong>Responsable:</strong>{" "}
+                  {detail.client_name || <AssignPatientResponsible onAssigned={() => loadDetail(detail.id)} patientId={detail.id} token={token} />}
+                </p>
+              ) : null}
               <p><strong>Teléfono:</strong> {detail.phone || "-"}</p>
               <p><strong>Estado:</strong> {detail.is_active ? "Activo" : "Inactivo"}</p>
               <p><strong>Sexo:</strong> {getSexLabel(detail.sex, user?.pos_type)}</p>

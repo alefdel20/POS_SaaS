@@ -7,8 +7,9 @@ import { useAuth } from "../context/AuthContext";
 import type { ClinicalAppointment, ClinicalConsultation, User } from "../types";
 import { shortDate } from "../utils/format";
 import { getAppointmentAreaFromPath } from "../utils/navigation";
-import { getSexLabel, hidesAesthetics, isPharmacyClinicPos, showsPatientSpecies } from "../utils/pos";
+import { getSexLabel, hidesAesthetics, isPharmacyClinicPos, showsPatientSpecies, usesHumanPatientsOnly } from "../utils/pos";
 import { canAccessClinical } from "../utils/roles";
+import { getMexicoCityDateInputValue, getMexicoCityDateTimeLocalValue } from "../utils/timezone";
 
 type AppointmentFormState = {
   doctor_user_id: string;
@@ -21,9 +22,17 @@ type AppointmentFormState = {
   notes: string;
 };
 
+const STATUS_LABELS: Record<ClinicalAppointment["status"], string> = {
+  scheduled: "Programada",
+  confirmed: "Confirmada",
+  completed: "Completada",
+  cancelled: "Cancelada",
+  no_show: "No asistio"
+};
+
 const emptyForm: AppointmentFormState = {
   doctor_user_id: "",
-  appointment_date: new Date().toISOString().slice(0, 10),
+  appointment_date: getMexicoCityDateInputValue(),
   start_time: "",
   end_time: "",
   area: "CLINICA",
@@ -37,7 +46,7 @@ const emptyPatientValue: NameAutocompleteValue = { id: null, name: "" };
 function appointmentToForm(appointment: ClinicalAppointment | null): AppointmentFormState {
   return {
     doctor_user_id: appointment?.doctor_user_id ? String(appointment.doctor_user_id) : "",
-    appointment_date: appointment?.appointment_date || new Date().toISOString().slice(0, 10),
+    appointment_date: appointment?.appointment_date || getMexicoCityDateInputValue(),
     start_time: appointment?.start_time?.slice(0, 5) || "",
     end_time: appointment?.end_time?.slice(0, 5) || "",
     area: appointment?.area || "CLINICA",
@@ -56,6 +65,10 @@ function appointmentToPatientValue(appointment: ClinicalAppointment | null): Nam
   };
 }
 
+function getCurrentTime() {
+  return getMexicoCityDateTimeLocalValue(new Date().toISOString()).slice(11);
+}
+
 function formatTimeRange(startTime: string, endTime: string | null) {
   return `${startTime.slice(0, 5)} - ${endTime ? endTime.slice(0, 5) : "sin hora fin"}`;
 }
@@ -70,6 +83,7 @@ export function MedicalAppointmentsPage() {
   const { token, user } = useAuth();
   // Caja agenda y consulta citas; editar, consultas e historial son del equipo clinico.
   const isClinicalUser = canAccessClinical(user?.role);
+  const humanPatientsOnly = usesHumanPatientsOnly(user?.pos_type);
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -90,6 +104,7 @@ export function MedicalAppointmentsPage() {
   const [form, setForm] = useState<AppointmentFormState>({
     ...emptyForm,
     area: forcedArea || emptyForm.area,
+    start_time: humanPatientsOnly ? getCurrentTime() : "",
     appointment_date: searchParams.get("date") || emptyForm.appointment_date
   });
   const [mode, setMode] = useState<"create" | "edit">("create");
@@ -224,6 +239,7 @@ export function MedicalAppointmentsPage() {
     setForm({
       ...emptyForm,
       area: forcedArea || "CLINICA",
+      start_time: humanPatientsOnly ? getCurrentTime() : "",
       appointment_date: date,
       doctor_user_id: doctorUserId,
       specialty: nextDoctor?.specialty || ""
@@ -366,7 +382,7 @@ export function MedicalAppointmentsPage() {
                 <button className={`timeline-card ${appointment.id === selectedId ? "timeline-card-active" : ""}`} key={appointment.id} onClick={() => setSelectedId(appointment.id)} type="button">
                   <div className="panel-header">
                     <strong>{formatTimeRange(appointment.start_time, appointment.end_time)}</strong>
-                    <span className={`status-badge appointment-status-${appointment.status}`}>{appointment.status}</span>
+                    <span className={`status-badge appointment-status-${appointment.status}`}>{STATUS_LABELS[appointment.status]}</span>
                   </div>
                   <div>{appointment.patient_name}</div>
                   <div className="muted">{appointment.doctor_name || "Sin doctor"} · {appointment.specialty || appointment.area}</div>
@@ -410,7 +426,7 @@ export function MedicalAppointmentsPage() {
                   <button className={`timeline-card ${appointment.id === selectedId ? "timeline-card-active" : ""}`} key={appointment.id} onClick={() => setSelectedId(appointment.id)} type="button">
                     <div className="panel-header">
                       <strong>{formatTimeRange(appointment.start_time, appointment.end_time)}</strong>
-                      <span className={`status-badge appointment-status-${appointment.status}`}>{appointment.status}</span>
+                      <span className={`status-badge appointment-status-${appointment.status}`}>{STATUS_LABELS[appointment.status]}</span>
                     </div>
                     <div>{appointment.patient_name}</div>
                     <div className="muted">{appointment.doctor_name || "Sin doctor"} · {appointment.specialty || appointment.area}</div>
@@ -432,7 +448,7 @@ export function MedicalAppointmentsPage() {
         <div className="panel-header">
           <div>
             <h2>{mode === "edit" ? "Editar cita" : "Nueva cita"}</h2>
-            <p className="muted">El backend valida negocio, doctor y empalmes. Aqui solo dejamos el flujo mas claro para operar.</p>
+            <p className="muted">Elige al paciente, el horario y el doctor.</p>
           </div>
           {detail && isClinicalUser ? <button className="button ghost" onClick={startEdit} type="button">Editar</button> : null}
         </div>
@@ -463,10 +479,12 @@ export function MedicalAppointmentsPage() {
               </label>
             </div>
           ) : null}
-          <label>
-            Responsable
-            <input disabled value={patientValue.meta?.client_name || (patientValue.id || patientValue.name.trim() ? "Sin responsable" : "")} />
-          </label>
+          {!humanPatientsOnly ? (
+            <label>
+              Responsable
+              <input disabled value={patientValue.meta?.client_name || (patientValue.id || patientValue.name.trim() ? "Sin responsable" : "")} />
+            </label>
+          ) : null}
           <label>
             Fecha
             <input type="date" value={form.appointment_date} onChange={(event) => setForm({ ...form, appointment_date: event.target.value })} />
@@ -507,16 +525,15 @@ export function MedicalAppointmentsPage() {
             Area / especialidad
             <input value={form.specialty} onChange={(event) => setForm({ ...form, specialty: event.target.value })} />
           </label>
-          <label>
-            Estado
-            <select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value as ClinicalAppointment["status"] })}>
-              <option value="scheduled">Programada</option>
-              <option value="confirmed">Confirmada</option>
-              <option value="completed">Completada</option>
-              <option value="cancelled">Cancelada</option>
-              <option value="no_show">No asistio</option>
-            </select>
-          </label>
+          {/* Una cita nueva siempre nace programada; al editar es la unica forma de cancelarla. */}
+          {!humanPatientsOnly || mode === "edit" ? (
+            <label>
+              Estado
+              <select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value as ClinicalAppointment["status"] })}>
+                {Object.entries(STATUS_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
+          ) : null}
           <label className="form-span-2">
             Notas
             <textarea value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} />
@@ -530,16 +547,18 @@ export function MedicalAppointmentsPage() {
         {detail ? (
           <div className="info-card">
             <p><strong>Paciente:</strong> {detail.patient_name}</p>
-            <p>
-              <strong>Responsable:</strong>{" "}
-              {detail.client_name || (isClinicalUser ? <AssignPatientResponsible onAssigned={() => loadDetail(detail.id)} patientId={detail.patient_id} token={token} /> : "Sin responsable")}
-            </p>
+            {!humanPatientsOnly || detail.client_name ? (
+              <p>
+                <strong>Responsable:</strong>{" "}
+                {detail.client_name || (isClinicalUser ? <AssignPatientResponsible onAssigned={() => loadDetail(detail.id)} patientId={detail.patient_id} token={token} /> : "Sin responsable")}
+              </p>
+            ) : null}
             <p><strong>Fecha:</strong> {shortDate(detail.appointment_date)}</p>
             <p><strong>Horario:</strong> {formatTimeRange(detail.start_time, detail.end_time)}</p>
             <p><strong>Area:</strong> {detail.area}</p>
             <p><strong>Doctor:</strong> {detail.doctor_name || "-"}</p>
             <p><strong>Especialidad:</strong> {detail.specialty || "-"}</p>
-            <p><strong>Estado:</strong> {detail.status}</p>
+            <p><strong>Estado:</strong> {STATUS_LABELS[detail.status]}</p>
             {isClinicalUser ? <div className="inline-actions">
               <button
                 className="button ghost"
