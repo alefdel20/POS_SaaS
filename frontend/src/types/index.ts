@@ -31,7 +31,6 @@ export interface User {
   must_change_password?: boolean;
   cobro_directo?: boolean;
   support_mode_active?: boolean;
-  tutorial_seen?: boolean;
   has_ai_access?: boolean;
   plan_key?: string;
   trial_days_remaining?: number | null;

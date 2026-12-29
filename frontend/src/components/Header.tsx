@@ -151,7 +151,7 @@ export function Header({ isSidebarOpen, onMenuToggle, menuToggleRef, showMenuTog
               <span>Menú</span>
             </button>
           ) : null}
-          <div className="header-brand-block" data-tour="user-menu">
+          <div className="header-brand-block">
             <p className="header-title">{headerTitle}</p>
             <p className="header-subtitle">
               {user?.full_name} | {getRoleLabel(user?.role)}{user?.business_name ? ` | ${user.business_name}` : ""}
@@ -166,7 +166,7 @@ export function Header({ isSidebarOpen, onMenuToggle, menuToggleRef, showMenuTog
               )}
             </p>
           </div>
-          {user && <span data-tour="branch-selector"><BranchSelector /></span>}
+          {user && <span><BranchSelector /></span>}
         </div>
         <button className="button ghost" onClick={logout}>
           Cerrar sesion

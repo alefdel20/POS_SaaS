@@ -4,11 +4,11 @@ import { apiRequest } from "../api/client";
 import { Header } from "../components/Header";
 import { Sidebar } from "../components/Sidebar";
 import { HotkeysOverlay } from "../components/HotkeysOverlay";
-import { OnboardingTour, type OnboardingTourHandle } from "../components/OnboardingTour";
 import { useAuth } from "../context/AuthContext";
 import { useHotkeys } from "../hooks/useHotkeys";
 import { isBundleSkipped } from "../services/storage";
 import type { OnboardingBundleResponse } from "../types";
+import { resolveBusinessVertical } from "../utils/navigation";
 import { ROLE_ADMIN, normalizeRole } from "../utils/roles";
 
 const ONBOARDING_BUNDLE_PATH_PREFIX = "/onboarding/bundle";
@@ -20,13 +20,8 @@ export function AppLayout() {
   const { showOverlay } = useHotkeys();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const menuToggleRef = useRef<HTMLButtonElement | null>(null);
-  const tourRef = useRef<OnboardingTourHandle | null>(null);
   const isAdmin = normalizeRole(user?.role) === ROLE_ADMIN;
-  const isOnBundleWizard = location.pathname.startsWith(ONBOARDING_BUNDLE_PATH_PREFIX);
-  // Solo admin consulta el paquete inicial; el tour espera a que se resuelva para no arrancar sobre el wizard.
-  const [bundleChecked, setBundleChecked] = useState(false);
-  const shouldAutoStart = Boolean(user && user.tutorial_seen === false && (!isAdmin || bundleChecked) && !isOnBundleWizard);
-  const hasRailSidebar = user?.pos_type === "Veterinaria";
+  const hasRailSidebar = resolveBusinessVertical(user?.pos_type) === "healthcare";
   // El rail solo ocupa espacio propio cuando esta visible; mientras el panel esta
   // abierto el rail se oculta (ver VeterinariaSidebarRail) y no hay que reservarle margen.
   const isRailVisible = hasRailSidebar && !isSidebarOpen;
@@ -74,10 +69,7 @@ export function AppLayout() {
   useEffect(() => {
     if (!isAdmin || !user?.id) return;
     // Entrada directa al wizard: el Paso 1 hace su propio GET, no duplicarlo aqui.
-    if (location.pathname.startsWith(ONBOARDING_BUNDLE_PATH_PREFIX) || isBundleSkipped(user.business_id)) {
-      setBundleChecked(true);
-      return;
-    }
+    if (location.pathname.startsWith(ONBOARDING_BUNDLE_PATH_PREFIX) || isBundleSkipped(user.business_id)) return;
 
     let cancelled = false;
     apiRequest<OnboardingBundleResponse>("/onboarding/bundle", { token })
@@ -89,9 +81,6 @@ export function AppLayout() {
       })
       .catch(() => {
         // Sin paquete disponible (red, negocio sin contexto): seguir con el dashboard normal.
-      })
-      .finally(() => {
-        if (!cancelled) setBundleChecked(true);
       });
     return () => {
       cancelled = true;
@@ -145,7 +134,6 @@ export function AppLayout() {
           <Outlet />
         </main>
       </div>
-      {user ? <OnboardingTour autoStart={shouldAutoStart} ref={tourRef} /> : null}
       <HotkeysOverlay isRestaurant={user?.pos_type === "Restaurante"} visible={showOverlay} />
     </div>
   );

@@ -1,7 +1,6 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { apiRequest } from "../api/client";
 import { useAuth } from "../context/AuthContext";
-import { OnboardingTour, type OnboardingTourHandle } from "../components/OnboardingTour";
 import { CancelSubscriptionModal } from "../components/CancelSubscriptionModal";
 import { PrescriptionTemplatePreview, type PrescriptionTemplateKey } from "../components/PrescriptionTemplatePreview";
 import { setStoredTheme } from "../services/storage";
@@ -126,7 +125,6 @@ const PLANES = [
 export function ProfilePage() {
   const { token, user, refreshUser } = useAuth();
   const isDoctor = normalizeRole(user?.role) === "clinico";
-  const tourRef = useRef<OnboardingTourHandle | null>(null);
   const [profile, setProfile] = useState<CompanyProfile | null>(null);
   const [doctorProfile, setDoctorProfile] = useState<DoctorProfile | null>(null);
   const [formData, setFormData] = useState<ProfileFormState>(emptyForm);
@@ -875,15 +873,7 @@ export function ProfilePage() {
         <button className="button" disabled={savingSection === "general"} type="submit">
           {savingSection === "general" ? "Guardando..." : "Guardar información general"}
         </button>
-        <button
-          className="button ghost"
-          onClick={() => tourRef.current?.startTour()}
-          type="button"
-        >
-          🎓 Ver tutorial de nuevo
-        </button>
       </form>
-      <OnboardingTour autoStart={false} ref={tourRef} />
       {showCancelModal ? (
         <CancelSubscriptionModal
           nextPaymentDate={profile?.subscription?.next_payment_date ?? null}

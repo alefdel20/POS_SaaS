@@ -3,7 +3,7 @@ import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import { AnkodeLogo } from "./AnkodeLogo";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest } from "../api/client";
-import { getSidebarSectionsForVertical, type SidebarMenuItem, type SidebarMenuSection } from "../utils/navigation";
+import { getSidebarSectionsForVertical, resolveBusinessVertical, type SidebarMenuItem, type SidebarMenuSection } from "../utils/navigation";
 import { canUseCreditCollections } from "../utils/pos";
 import type { ProductUpdateRequestPendingSummary } from "../types";
 import { canAccessDashboard, isManagementRole } from "../utils/roles";
@@ -56,37 +56,6 @@ function toDomId(value: string) {
   return `sidebar-${value.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
 }
 
-const TOUR_ROUTE_MAP: Record<string, string> = {
-  "/sales": "nav-sales",
-  "/retail/sales": "nav-sales",
-  "/health/sales": "nav-sales",
-  "/health/sales/food": "nav-sales",
-  "/health/sales/accessories": "nav-sales",
-  "/health/sales/medications": "nav-sales",
-  "/products": "nav-products",
-  "/retail/products": "nav-products",
-  "/health/products/food": "nav-products",
-  "/health/products/accessories": "nav-products",
-  "/health/products/medications": "nav-products",
-  "/health/products": "nav-products",
-  "/finances": "nav-finances",
-  "/retail/admin/finances": "nav-finances",
-  "/health/admin/finances": "nav-finances",
-  "/patients": "nav-patients",
-  "/health/patients": "nav-patients",
-  "/medical-appointments": "nav-appointments",
-  "/health/appointments/medica": "nav-appointments",
-  "/health/appointments/estetica": "nav-appointments",
-  "/restaurant/map": "nav-restaurant-map",
-  "/daily-cut": "nav-daily-cut",
-  "/retail/admin/daily-cut": "nav-daily-cut",
-  "/health/admin/daily-cut": "nav-daily-cut"
-};
-
-function getTourId(to?: string): string | undefined {
-  return to ? TOUR_ROUTE_MAP[to] : undefined;
-}
-
 const LABEL_OVERRIDES: Record<string, string> = {
   "/products": "Inventario",
   "/retail/products": "Inventario",
@@ -106,7 +75,7 @@ function canOpenInNewTab(item: SidebarMenuItem) {
 
 // ---------------------------------------------------------------------------
 // Todo lo de abajo hasta SidebarBranch es compartido entre el layout legacy
-// (todos los pos_type) y el layout nuevo (solo Veterinaria, ver mas abajo).
+// (retail y restaurante) y el layout nuevo (giros de salud, ver mas abajo).
 // ---------------------------------------------------------------------------
 
 // Tipo puramente visual: superset de SidebarMenuItem usado unicamente por
@@ -121,7 +90,7 @@ type SidebarVisualSection = {
   items: SidebarVisualItem[];
 };
 
-// Estas tres categorias se agrupan visualmente bajo "Catalogo" (solo Veterinaria),
+// Estas tres categorias se agrupan visualmente bajo "Catalogo" (Veterinaria y Dentista),
 // pero siguen siendo nodos independientes en los datos de navegacion.
 const CATALOG_LABELS = ["Alimentos", "Accesorios", "Medicamentos e insumos"];
 const CLINICAL_GROUP_LABEL = "Atencion medica o clinica";
@@ -162,7 +131,7 @@ function extractAlerts(items: SidebarVisualItem[]): { alerts: SidebarVisualItem 
 
 // Reorganiza los datos de navigation.ts en la nueva jerarquia visual (Catalogo, Mas usado,
 // Configuracion) sin tocar labels, rutas ni roles de los nodos originales.
-// Solo se invoca para pos_type === "Veterinaria".
+// Solo se invoca para giros de salud.
 function buildVisualStructure(sections: SidebarMenuSection[]) {
   let configItems: SidebarVisualItem[] = [];
   let alertsItem: SidebarVisualItem | null = null;
@@ -202,6 +171,12 @@ function buildVisualStructure(sections: SidebarMenuSection[]) {
           items.push({ label: "Catalogo", children: catalogChildren });
           catalogInserted = true;
         }
+        return;
+      }
+
+      // Farmacias y clinica chica traen un solo grupo "Productos" en lugar de las tres categorias.
+      if (item.label === "Productos" && item.children?.length) {
+        items.push({ ...item, label: "Catalogo" });
         return;
       }
 
@@ -299,7 +274,6 @@ function SidebarBranch({
           aria-controls={submenuId}
           aria-expanded={isOpen}
           className={`nav-tree-toggle ${isOpen ? "expanded" : ""} ${hasActiveDescendant ? "has-active-child" : ""}`}
-          data-tour-expand={item.label === "Productos" ? "productos" : undefined}
           onClick={() => onToggle(nodeKey, accordionSiblings)}
           type="button"
         >
@@ -350,13 +324,11 @@ function SidebarBranch({
   };
 
   if (hasContextMenu) {
-    const tourId = getTourId(item.to);
     return (
       <div className={`nav-link-with-menu nav-link-level-${level}`}>
         <NavLink
           to={item.to}
           className={() => `nav-link ${isActive ? "active" : ""}`}
-          data-tour={tourId}
           end
           onClick={handleLinkClick}
         >
@@ -407,7 +379,6 @@ function SidebarBranch({
     <NavLink
       to={item.to}
       className={() => `nav-link nav-link-level-${level} ${isActive ? "active" : ""}`}
-      data-tour={getTourId(item.to)}
       end
       onClick={handleLinkClick}
     >
@@ -426,7 +397,7 @@ type SidebarNavProps = {
 };
 
 // ---------------------------------------------------------------------------
-// Layout original (todos los pos_type excepto Veterinaria): arbol plano tal
+// Layout original (retail y restaurante): arbol plano tal
 // cual lo entrega getSidebarSectionsForVertical, sin buscador ni agrupaciones.
 // Es intencionalmente una copia fiel del Sidebar previo al rediseño, para que
 // sea trivial de comparar/revertir si algo se necesita ajustar.
@@ -549,7 +520,6 @@ function LegacySidebar({ isOpen, onClose, sections, badges, currentRole }: Sideb
     <aside
       aria-hidden={!isOpen}
       className={`sidebar ${isOpen ? "open" : ""}`}
-      data-tour="sidebar"
       id="app-sidebar"
       onClick={handleSidebarClick}
       ref={sidebarRef}
@@ -625,7 +595,7 @@ type VeterinariaSidebarPanelProps = {
 };
 
 // ---------------------------------------------------------------------------
-// Layout nuevo (solo pos_type === "Veterinaria"): buscador, bloque "Mas usado"
+// Layout nuevo (giros de salud): buscador, bloque "Mas usado"
 // fijo, agrupacion "Catalogo" con acordeon exclusivo, y "Configuracion" al pie.
 // Se monta como panel expandido junto al rail (VeterinariaSidebarRail); la
 // estructura visual (treeSections/configItems/alertsItem/pinnedItems) se calcula
@@ -878,7 +848,6 @@ function VeterinariaSidebar({ isOpen, onClose, badges, currentRole, treeSections
     <aside
       aria-hidden={!isOpen}
       className={`sidebar ${isOpen ? "open" : ""}`}
-      data-tour="sidebar"
       id="app-sidebar"
       onClick={handleSidebarClick}
       ref={sidebarRef}
@@ -1070,7 +1039,7 @@ type VeterinariaSidebarRailProps = {
 };
 
 // Rail angosto de solo iconos, fijo a la izquierda, siempre visible para
-// pos_type === "Veterinaria" (reemplaza al boton "Menu" del Header). Un click en
+// los giros de salud (reemplaza al boton "Menu" del Header). Un click en
 // cualquier icono (excepto el logo, que navega directo) expande el panel completo
 // (VeterinariaSidebar) con la seccion correspondiente ya abierta.
 function VeterinariaSidebarRail({ isOpen, onClose, onOpen, sections, badges, currentRole }: VeterinariaSidebarRailProps) {
@@ -1190,9 +1159,9 @@ type SidebarProps = {
   onOpen?: () => void;
 };
 
-// Punto unico donde se decide el layout por pos_type. Hoy solo "Veterinaria" usa
-// el rediseño (rail + buscador/Mas usado/Catalogo/Configuracion); cualquier otro
-// rubro cae al layout original. Para expandir el rediseño a otro rubro, agregarlo aqui.
+// Punto unico donde se decide el layout. Los giros de salud usan el rediseño (rail +
+// buscador/Mas usado/Catalogo/Configuracion); los demas, el layout original. Para
+// expandirlo a otro giro, cambiarlo aqui y en AppLayout (hasRailSidebar).
 export function Sidebar({ isOpen, onClose, onOpen }: SidebarProps) {
   const { user, token } = useAuth();
   const currentRole = user?.role;
@@ -1237,7 +1206,7 @@ export function Sidebar({ isOpen, onClose, onOpen }: SidebarProps) {
     };
   }, [token, user?.business_id, user?.role]);
 
-  if (user?.pos_type === "Veterinaria") {
+  if (resolveBusinessVertical(user?.pos_type) === "healthcare") {
     return <VeterinariaSidebarRail badges={badges} currentRole={currentRole} isOpen={isOpen} onClose={onClose} onOpen={onOpen} sections={sections} />;
   }
 
