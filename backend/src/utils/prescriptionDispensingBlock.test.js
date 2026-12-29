@@ -229,3 +229,21 @@ test("clinicalService.getPrescriptionDetail: item dispensed_quantity is computed
   assert.equal(detail.items[0].dispensed_quantity, 3);
   assert.equal(typeof detail.items[0].dispensed_quantity, "number");
 });
+
+test("clinicalService.updatePrescription: el renglon surtido se actualiza en su lugar y no se borra", async () => {
+  stubPoolQuery({ prescriptionRow: basicPrescriptionRow(), itemRows: [dispensedItemRow()] });
+  currentMockClient = createMockClient({
+    patientRow,
+    productRows: [{ id: 55, name: "Amoxicilina", unidad_de_venta: "pieza", stock: 40, category: "Medicamento", catalog_type: "medications" }]
+  });
+  const line = { product_id: 55, dose: "250mg", frequency: "Cada 12h", duration: "7 dias", route_of_administration: "Oral" };
+
+  await clinicalService.updatePrescription(300, { patient_id: 900, diagnosis: "x", items: [{ ...line, quantity: 9 }, line] }, { id: 42, business_id: 7, role: "clinico" });
+
+  const keptId = Number(dispensedItemRow().id);
+  assert.deepEqual(findCall(currentMockClient.calls, /^DELETE FROM medical_prescription_items\b/i).params, [300, [keptId]]);
+  const updates = currentMockClient.calls.filter((call) => /^\s*UPDATE medical_prescription_items\b/i.test(call.sql));
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].params[5], keptId);
+  assert.equal(currentMockClient.calls.filter((call) => /INSERT INTO medical_prescription_items/i.test(call.sql)).length, 1);
+});

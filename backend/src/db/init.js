@@ -1,13 +1,13 @@
 const crypto = require("crypto");
 const pool = require("./pool");
-const { seedVeterinaryConsultationProduct } = require("../services/initialCatalogSeedService");
+const { seedConsultationProduct } = require("../services/initialCatalogSeedService");
 
 const POS_TYPES = ["Tlapaleria", "Tienda", "Farmacia", "Veterinaria", "Papeleria", "Dentista", "FarmaciaConsultorio", "ClinicaChica", "Otro", "Restaurante"];
 const SEED_BUSINESS = { name: "Negocio Semilla", slug: "default" };
 // IMPORTANTE: incrementar este marcador cada vez que se edite el DDL de este archivo. Se guarda en
 // schema_meta al terminar la migracion; si coincide al arrancar, ensureDatabaseCompatibility() no
 // ejecuta DDL. Sin el incremento, los cambios nuevos de esquema NO se aplican en BDs ya migradas.
-const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-24 RETURNS-EXCHANGE-DIFFERENCE-1 ===";
+const INIT_VERSION_MARKER = "=== DB INIT VERSION 2026-12-29 CLINIC-CONSULTATION-PRODUCT-1 ===";
 // Clave fija (bigint, forma de un solo argumento) del advisory lock que serializa la migracion entre
 // instancias. Los demas advisory locks del backend usan la forma (int, int), que en Postgres es un
 // espacio de claves distinto, asi que no colisionan. No cambiar: todas las instancias deben usar la misma.
@@ -4282,17 +4282,17 @@ async function ensureHealthcareCardexEntries(client) {
   );
 }
 
-// Migration 58 — backfill producto-servicio "Consulta veterinaria" para
-// negocios pos_type = 'Veterinaria' que no lo tengan. Usa la misma funcion que el
+// Migration 58 — backfill producto-servicio "Consulta" (SERV-CONSULTA) para
+// negocios con consultorio que no lo tengan. Usa la misma funcion que el
 // alta de negocios (genera un barcode unico por negocio: la columna es NOT NULL).
 // Idempotente: solo inserta donde falta el SKU, nunca toca productos existentes.
-async function ensureVeterinaryConsultationServiceProduct(client) {
+async function ensureConsultationServiceProduct(client) {
   const { rows: businesses } = await execQuery(
     client,
     `
     SELECT b.id, b.pos_type
     FROM businesses b
-    WHERE b.pos_type = 'Veterinaria'
+    WHERE b.pos_type IN ('Veterinaria', 'Dentista', 'FarmaciaConsultorio', 'ClinicaChica')
       AND NOT EXISTS (
         SELECT 1 FROM products p
         WHERE p.business_id = b.id AND UPPER(p.sku) = 'SERV-CONSULTA'
@@ -4301,7 +4301,7 @@ async function ensureVeterinaryConsultationServiceProduct(client) {
     `
   );
   for (const business of businesses) {
-    await seedVeterinaryConsultationProduct(client, business);
+    await seedConsultationProduct(client, business);
   }
 }
 
@@ -4459,8 +4459,8 @@ async function ensureDatabaseCompatibility() {
     console.info("[DB-COMPAT] ensureHealthcareCardexEntries");
     await ensureHealthcareCardexEntries(client);
 
-    console.info("[DB-COMPAT] ensureVeterinaryConsultationServiceProduct");
-    await ensureVeterinaryConsultationServiceProduct(client);
+    console.info("[DB-COMPAT] ensureConsultationServiceProduct");
+    await ensureConsultationServiceProduct(client);
 
     console.info("[DB-COMPAT] ensureSupportUsers");
     await ensureSupportUsers(client);

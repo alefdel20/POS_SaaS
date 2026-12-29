@@ -76,7 +76,7 @@ Montaje de routers: `backend/src/app.js:101` (`/prescription-checkout-requests`)
 
 - **POS/Ventas** (`saleService.js`, `SalesPage.tsx`): la venta final siempre pasa por el flujo normal de `sales`/`sale_items`; los ítems de receta se vinculan vía `prescription_item_id` → tabla `sale_prescription_item_links`, que permite rastrear qué se dispensó de qué receta.
 - **Catálogo de productos**: cada medicamento recetado debe existir como `product` (con excepción del ítem "libre"/fuera de catálogo, que no se puede cobrar — sólo se imprime). El SKU `SERV-CONSULTA` vive en el mismo catálogo `products`.
-- **Inventario/Stock**: `deducts_stock` en `medical_prescription_items` controla si el ítem descuenta stock al venderse; `stock_snapshot` guarda el stock del producto al momento de recetar.
+- **Inventario/Stock**: `deducts_stock` en `medical_prescription_items` sólo indica si el ítem se lleva del negocio o se compra aparte; emitir o editar una receta no mueve existencias, sólo la venta. `stock_deducted = TRUE` queda únicamente en recetas anteriores a esa regla y se compensa al venderlas, editarlas o cancelarlas; `stock_snapshot` guarda el stock del producto al momento de recetar.
 - **Usuarios/Roles**: acceso al módulo clínico gated por `requireClinicalAccess` (`backend/src/middleware/authMiddleware.js:109`) y `ROUTE_ROLES.clinical` (`frontend/src/utils/roles.ts:18`) = superusuario/admin/clinico. El toggle `cobro_directo` sólo aplica y sólo es editable (por admin/superusuario) para usuarios `role='clinico'`.
 - **Auditoría**: cada create/complete/cancel de `prescription_checkout_requests` se registra vía `saveAuditLog` (`prescriptionCheckoutRequestService.js` líneas 288-303, 376-389, 448-461).
 

@@ -9,7 +9,8 @@ const { getMexicoCityDate, getMexicoCityTime } = require("../utils/timezone");
 const { createAdministrativeInvoiceFromSale } = require("./adminInvoiceService");
 const { saveAuditLog } = require("./auditLogService");
 const { emitActorAutomationEvent } = require("./automationEventService");
-const { canUseCreditCollections, controlsStock } = require("../utils/business");
+const { canUseCreditCollections, controlsStock, usesHumanPatientsOnly } = require("../utils/business");
+const { PENDING_QUANTITY_SQL } = require("../utils/prescriptionPending");
 const { findOrCreateClient } = require("./clientService");
 const { calculateKitPrice } = require("./kitService");
 // Fase 5, Parte B: dispensacion. syncPrescriptionToHealthcareOnUpdate is
@@ -404,6 +405,54 @@ async function getSalesTrends(period, actor) {
   return { period: selected.label, items: rows.map((row) => ({ ...row, position: Number(row.position), units_sold: Number(row.units_sold), revenue: Number(row.revenue) })) };
 }
 
+// Controles de receta al vender: ni recetas canceladas, ni renglones de otra receta, ni mas
+// piezas de las recetadas. Bloquea la receta para que dos cajas no surtan lo mismo a la vez.
+async function assertPrescriptionSaleAllowed({ prescriptionId, lines, businessId, client }) {
+  const linkedIds = lines.map((line) => line.prescriptionItemId).filter(Boolean);
+  if (!prescriptionId && !linkedIds.length) return;
+
+  const { rows: prescriptions } = await client.query(
+    `SELECT id, status
+     FROM medical_prescriptions
+     WHERE business_id = $1
+       AND (id = $2 OR id IN (SELECT prescription_id FROM medical_prescription_items WHERE id = ANY($3::bigint[])))
+     ORDER BY id
+     FOR UPDATE`,
+    [businessId, prescriptionId, linkedIds]
+  );
+  if (prescriptions.some((row) => row.status === "cancelled")) {
+    throw new ApiError(409, "La receta está cancelada y no se puede surtir");
+  }
+  if (prescriptions.length > 1) {
+    throw new ApiError(409, "La venta mezcla medicamentos de otra receta. Cobra cada receta por separado.");
+  }
+  if (prescriptions[0]?.status !== "issued") return;
+
+  const { rows: items } = await client.query(
+    `SELECT mpi.id, mpi.product_id, mpi.medication_name_snapshot, ${PENDING_QUANTITY_SQL} AS pending
+     FROM medical_prescription_items mpi
+     WHERE mpi.prescription_id = $1`,
+    [prescriptions[0].id]
+  );
+  for (const line of lines) {
+    // Quitar el renglon y volver a escanear el producto no evita el limite: se liga a la receta.
+    if (!line.prescriptionItemId && line.productId) {
+      line.prescriptionItemId = Number(items.find((item) => Number(item.product_id) === Number(line.productId))?.id) || null;
+    }
+  }
+  for (const item of items) {
+    const requested = roundToScale(lines
+      .filter((line) => line.prescriptionItemId === Number(item.id))
+      .reduce((sum, line) => sum + line.quantity, 0), 3);
+    const pending = Math.max(Number(item.pending), 0);
+    if (requested > pending) {
+      throw new ApiError(409, pending
+        ? `De "${item.medication_name_snapshot}" solo quedan ${pending} por surtir en esta receta`
+        : `"${item.medication_name_snapshot}" ya se surtió completo en esta receta`);
+    }
+  }
+}
+
 // Fase 5, Parte B: writes the public.* side of dispensacion —
 // sale_prescription_item_links, keyed to medical_prescription_items (public),
 // same convention sale_prescription_links already uses for prescription_id
@@ -425,6 +474,21 @@ async function recordPrescriptionItemDispensing({ prescriptionItemId, saleItemId
   }
   if (prescriptionItem.prescription_status !== "issued") {
     throw new ApiError(409, "Solo se puede dispensar de una receta emitida");
+  }
+
+  // Recetas anteriores a "solo la venta descuenta" ya movieron existencias al emitirse: se
+  // regresan una sola vez, porque la venta descuenta la cantidad vendida como cualquier otra.
+  if (prescriptionItem.stock_deducted) {
+    const { rows: released } = await client.query(
+      "UPDATE medical_prescription_items SET stock_deducted = FALSE WHERE id = $1 AND stock_deducted RETURNING quantity",
+      [prescriptionItemId]
+    );
+    if (released[0]) {
+      await client.query(
+        "UPDATE products SET stock = stock + $1 WHERE id = $2 AND business_id = $3",
+        [released[0].quantity, productId, businessId]
+      );
+    }
   }
 
   await client.query(
@@ -591,7 +655,8 @@ async function createSale(payload, user, branchId = null) {
         "SELECT client_id FROM patients WHERE id = $1 AND business_id = $2",
         [prescriptionSnapshot.patient_id, businessId]
       );
-      if (!billingPatientRows[0]?.client_id) {
+      // En giros de pacientes humanos el paciente es quien paga: no lleva responsable.
+      if (!billingPatientRows[0]?.client_id && !usesHumanPatientsOnly(user?.pos_type)) {
         throw new ApiError(400, "Este paciente no tiene responsable asignado. Asignalo antes de generar una consulta facturable o venta.");
       }
     }
@@ -701,6 +766,8 @@ async function createSale(payload, user, branchId = null) {
 
       normalizedItems.push({ productId: null, kitId, quantity, unitPrice, unitCost, subtotal, unidadDeVenta: "pieza", productName: kitNameRows[0].name, prescriptionItemId: null, displayUnit, displayQuantity });
     }
+
+    await assertPrescriptionSaleAllowed({ prescriptionId, lines: normalizedItems, businessId, client });
 
     const cartDiscountType = payload.cart_discount_type || null;
     const cartDiscountValue = Number(payload.cart_discount_value || 0);
@@ -1178,6 +1245,7 @@ module.exports = {
   listSales, listRecentSales, getSaleDetail, getSalesTrends, createSale, cancelSale,
   buildValidSaleStatusClause, getRecentProductsByUser,
   // exported for unit testing only (Fase 5, Parte B — dispensacion)
+  assertPrescriptionSaleAllowed,
   recordPrescriptionItemDispensing,
   buildSaleFingerprint
 };

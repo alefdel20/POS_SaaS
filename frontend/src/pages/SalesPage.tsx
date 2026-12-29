@@ -784,6 +784,12 @@ export function SalesPage() {
     // empty made it look like the whole flow was blocked. It isn't — there's
     // just nothing to seed automatically; the vet adds whatever should be
     // billed (e.g. a "Consulta"/revision service) manually below.
+    if (prescription.status === "cancelled") {
+      setPrescriptionSeedId(null);
+      setWarnings(["Esta receta está cancelada: sus medicamentos no se pueden surtir."]);
+      return;
+    }
+
     if (prescription.items.length === 0) {
       nextWarnings.push("Esta receta no tiene medicamentos ligados. Agrega manualmente lo que quieras cobrar (por ejemplo, la consulta/revision).");
     }
@@ -796,9 +802,14 @@ export function SalesPage() {
         nextWarnings.push(`El medicamento recetado "${item.medication_name_snapshot}" es libre (sin producto de catalogo) y no se puede agregar a la venta.`);
         continue;
       }
+      const pending = item.pending_quantity ?? item.quantity ?? 1;
+      if (pending <= 0) {
+        nextWarnings.push(`"${item.medication_name_snapshot}" ya se surtió completo en esta receta.`);
+        continue;
+      }
       try {
         const product = await apiRequest<Product>(`/products/${item.product_id}`, { token });
-        seededCart.push({ type: "product" as const, product, quantity: 1, prescriptionItemId: item.id });
+        seededCart.push({ type: "product" as const, product, quantity: pending, prescriptionItemId: item.id });
       } catch {
         nextWarnings.push(`El producto recetado "${item.medication_name_snapshot}" ya no existe o no esta disponible.`);
       }

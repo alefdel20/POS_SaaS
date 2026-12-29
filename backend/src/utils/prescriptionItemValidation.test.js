@@ -227,3 +227,22 @@ test("clinicalService.updatePrescription: succeeds when items is omitted, fallin
   const stockUpdate = mockClient.calls.find((call) => /^UPDATE products SET stock\b/i.test(call.sql.replace(/\s+/g, " ").trim()));
   assert.equal(stockUpdate, undefined, "an unrelated edit must not re-deduct stock for an already-deducted item");
 });
+
+test("clinicalService.updatePrescription: cambiar la cantidad no descuenta y regresa lo que la receta habia descontado", async () => {
+  stubExistingPrescriptionWithOneItem();
+  const mockClient = createFullUpdateMockClient();
+  pool.connect = async () => mockClient;
+
+  await clinicalService.updatePrescription(300, {
+    patient_id: 900,
+    diagnosis: "Otitis",
+    items: [{ product_id: 55, medication_name_snapshot: "Amoxicilina", item_category: "dispensed", quantity: 4 }]
+  }, { id: 42, business_id: 7, role: "clinico" });
+
+  const stockUpdates = mockClient.calls.filter((call) => /^\s*UPDATE products SET stock/i.test(call.sql));
+  assert.equal(stockUpdates.length, 1);
+  assert.match(stockUpdates[0].sql, /stock \+ \$1/);
+  assert.deepEqual(stockUpdates[0].params, [1, 55, 7]);
+  const itemInsert = mockClient.calls.find((call) => /INSERT INTO medical_prescription_items/i.test(call.sql));
+  assert.equal(itemInsert.params.at(-1), false, "el renglon nuevo no queda marcado como descontado");
+});

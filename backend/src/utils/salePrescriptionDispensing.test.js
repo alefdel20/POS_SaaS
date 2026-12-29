@@ -7,7 +7,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { recordPrescriptionItemDispensing } = require("../services/saleService");
+const { assertPrescriptionSaleAllowed, recordPrescriptionItemDispensing } = require("../services/saleService");
 
 function findCall(calls, pattern) {
   return calls.find((call) => pattern.test(call.sql.replace(/\s+/g, " ").trim()));
@@ -242,4 +242,50 @@ test("recordPrescriptionItemDispensing: if the mirror still can't be resolved af
 
   assert.ok(findCall(mockClient.calls, /^INSERT INTO sale_prescription_item_links\b/i), "the public-side link must still be recorded");
   assert.equal(findCall(mockClient.calls, /^INSERT INTO healthcare\.dispensing_logs\b/i), undefined, "no healthcare-side write when the mirror can't be resolved at all");
+});
+
+test("recordPrescriptionItemDispensing: una receta que ya habia descontado al emitirse regresa esa cantidad antes de vender", async () => {
+  const mockClient = createDispensingMockClient({
+    prescriptionItemRow: basicPrescriptionItemRow({ quantity: 3, stock_deducted: true }),
+    existingItemMirror: { id: 7001, prescription_id: 9500 },
+    patientRow: { id: 900, species: null },
+    healthcarePatientId: 5000
+  });
+  const baseQuery = mockClient.query;
+  mockClient.query = async (sql, params) => {
+    const result = await baseQuery(sql, params);
+    return /^UPDATE medical_prescription_items SET stock_deducted = FALSE/i.test(sql) ? { rows: [{ quantity: 3 }] } : result;
+  };
+
+  await recordPrescriptionItemDispensing({
+    prescriptionItemId: 1, saleItemId: 555, saleId: 777, productId: 55, quantity: 3,
+    businessId: 7, actor: { id: 42 }, client: mockClient
+  });
+
+  assert.deepEqual(findCall(mockClient.calls, /^UPDATE products SET stock = stock \+/i)?.params, [3, 55, 7]);
+});
+
+function prescriptionClient({ prescriptions, items = [] }) {
+  return { query: async (sql) => ({ rows: /FOR UPDATE/.test(sql) ? prescriptions : items }) };
+}
+const amoxicilina = { id: "1", product_id: 55, medication_name_snapshot: "Amoxicilina", pending: "2.000" };
+const line = (overrides = {}) => ({ productId: 55, quantity: 1, prescriptionItemId: 1, ...overrides });
+const conflict = (pattern) => (error) => error.statusCode === 409 && pattern.test(error.message);
+
+test("assertPrescriptionSaleAllowed: bloquea receta cancelada, renglones de otra receta y surtir de mas", async () => {
+  const check = (client, lines, prescriptionId = 300) => assertPrescriptionSaleAllowed({ prescriptionId, lines, businessId: 7, client });
+  const issued = { prescriptions: [{ id: "300", status: "issued" }], items: [amoxicilina] };
+
+  await assert.rejects(check(prescriptionClient({ prescriptions: [{ id: "300", status: "cancelled" }] }), [line({ prescriptionItemId: null })]), conflict(/cancelada/));
+  await assert.rejects(check(prescriptionClient({ prescriptions: [{ id: "300", status: "issued" }, { id: "301", status: "issued" }] }), [line()]), conflict(/otra receta/));
+  await assert.rejects(check(prescriptionClient(issued), [line({ quantity: 3 })]), conflict(/solo quedan 2/));
+  await assert.rejects(check(prescriptionClient(issued), [line(), line(), line()]), conflict(/solo quedan 2/));
+  await assert.rejects(check(prescriptionClient({ ...issued, items: [{ ...amoxicilina, pending: "0.000" }] }), [line()]), conflict(/ya se surtió completo/));
+  await assert.doesNotReject(check(prescriptionClient(issued), [line({ quantity: 2 }), line({ productId: 99, quantity: 9, prescriptionItemId: null })]));
+});
+
+test("assertPrescriptionSaleAllowed: el mismo producto escaneado sin ligar tambien cuenta", async () => {
+  const lines = [line({ prescriptionItemId: null })];
+  await assertPrescriptionSaleAllowed({ prescriptionId: 300, lines, businessId: 7, client: prescriptionClient({ prescriptions: [{ id: "300", status: "issued" }], items: [amoxicilina] }) });
+  assert.equal(lines[0].prescriptionItemId, 1);
 });

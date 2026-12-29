@@ -1508,7 +1508,7 @@ export function MedicalConsultationsPage() {
                           <td>{item.medication_name_snapshot}</td>
                           <td>{PRESCRIPTION_ITEM_CATEGORY_LABELS[item.item_category === "administered" ? "administered" : "dispensed"]}</td>
                           <td>{item.quantity ?? "-"}</td>
-                          <td>{item.product_id === null ? "Medicamento libre" : item.deducts_stock === false ? "No descuenta" : "Descuenta stock"}</td>
+                          <td>{item.product_id === null ? "Medicamento libre" : item.deducts_stock === false ? "No descuenta" : "Se descuenta al vender"}</td>
                           <td>{item.dispensed_quantity ? `${item.dispensed_quantity} dispensada(s)` : "Sin dispensar"}</td>
                         </tr>
                       ))}

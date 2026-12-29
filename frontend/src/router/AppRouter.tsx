@@ -44,6 +44,7 @@ import { KdsPage } from "../pages/KdsPage";
 import { ForgotPasswordPage } from "../pages/ForgotPasswordPage";
 import { ResetPasswordPage } from "../pages/ResetPasswordPage";
 import { PublicMenuPage } from "../pages/PublicMenuPage";
+import { CLINICAL_POS_TYPES } from "../utils/domainEnums";
 import { ROUTE_ROLES } from "../utils/roles";
 import { getDefaultRouteForUser } from "../utils/navigation";
 import { POS_TYPE_OPTIONS, controlsStock } from "../utils/pos";
@@ -76,7 +77,7 @@ export function AppRouter() {
               <Route path="/health/sales/accessories" element={<SalesPage />} />
               <Route path="/health/sales/medications" element={<SalesPage />} />
             </Route>
-            <Route element={<ProtectedRoute roles={[...ROUTE_ROLES.sales]} posTypes={["Veterinaria"]} />}>
+            <Route element={<ProtectedRoute roles={[...ROUTE_ROLES.sales]} posTypes={[...CLINICAL_POS_TYPES]} />}>
               <Route path="/prescription-checkout-requests" element={<PrescriptionCheckoutQueuePage />} />
             </Route>
             <Route element={<ProtectedRoute roles={[...ROUTE_ROLES.management, "gerente", "cajero"]} posTypes={STOCK_CONTROL_POS_TYPES} />}>
@@ -179,14 +180,16 @@ export function AppRouter() {
               <Route path="/health/admin/finances" element={<FinancesPage />} />
               <Route path="/services" element={<ServicesPage />} />
             </Route>
+            <Route element={<ProtectedRoute roles={[...ROUTE_ROLES.appointments]} />}>
+              <Route path="/medical-appointments" element={<MedicalAppointmentsPage />} />
+              <Route path="/health/appointments/medica" element={<MedicalAppointmentsPage />} />
+            </Route>
             <Route element={<ProtectedRoute roles={[...ROUTE_ROLES.clinical]} />}>
               <Route path="/clients" element={<ClientsPage />} />
               <Route path="/health/clients" element={<ClientsPage />} />
               <Route path="/patients" element={<PatientsPage />} />
               <Route path="/health/patients" element={<PatientsPage />} />
-              <Route path="/medical-appointments" element={<MedicalAppointmentsPage />} />
               <Route path="/health/appointments/estetica" element={<MedicalAppointmentsPage />} />
-              <Route path="/health/appointments/medica" element={<MedicalAppointmentsPage />} />
               <Route path="/medical-consultations" element={<MedicalConsultationsPage />} />
               <Route path="/health/consultations" element={<MedicalConsultationsPage />} />
               <Route path="/health/consultations/recetas" element={<MedicalConsultationsPage />} />

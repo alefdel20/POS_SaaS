@@ -2,6 +2,7 @@ const PDFDocument = require("pdfkit");
 const pool = require("../db/pool");
 const ApiError = require("../utils/ApiError");
 const { requireActorBusinessId } = require("../utils/tenant");
+const { PENDING_QUANTITY_SQL } = require("../utils/prescriptionPending");
 const { saveAuditLog } = require("./auditLogService");
 const { resolveStoredBusinessAssetAbsolutePath } = require("../utils/businessAssets");
 const { upsertAutomaticReminder, cancelAutomaticReminder } = require("./reminderService");
@@ -144,6 +145,7 @@ function mapPrescriptionItem(row) {
     // This is the source of truth assertNoDispensedPrescriptionItemsRemoved
     // below relies on to block editing/removing an already-dispensed item.
     dispensed_quantity: Number(row.dispensed_quantity || 0),
+    pending_quantity: row.pending_quantity === undefined ? undefined : Number(row.pending_quantity),
     // Migration 55.
     quantity: row.quantity === null || row.quantity === undefined ? null : Number(row.quantity),
     item_category: row.item_category || "dispensed",
@@ -396,7 +398,8 @@ async function getPrescriptionItems(prescriptionId, actor, client = pool) {
               SELECT SUM(spil.quantity_dispensed)
               FROM sale_prescription_item_links spil
               WHERE spil.prescription_item_id = mpi.id AND spil.business_id = $2
-            ), 0) AS dispensed_quantity
+            ), 0) AS dispensed_quantity,
+            GREATEST(${PENDING_QUANTITY_SQL}, 0) AS pending_quantity
      FROM medical_prescription_items mpi
      INNER JOIN medical_prescriptions mp ON mp.id = mpi.prescription_id AND mp.business_id = $2
      WHERE mpi.prescription_id = $1
@@ -421,10 +424,13 @@ async function getPrescriptionItems(prescriptionId, actor, client = pool) {
 // content can't both be covered by a single surviving line.
 function assertNoDispensedPrescriptionItemsRemoved(currentItems, incomingItems) {
   const dispensedItems = (currentItems || []).filter((item) => Number(item.dispensed_quantity || 0) > 0);
-  if (!dispensedItems.length) return;
+  // Por renglon entrante: id del renglon ya surtido que continua, para no perder lo surtido.
+  const keptIds = (incomingItems || []).map(() => null);
+  if (!dispensedItems.length) return keptIds;
 
   const candidates = (incomingItems || []).map((item) => ({
     product_id: Number(item.product_id),
+    quantity: Number(item.quantity ?? 1),
     dose: item.dose || null,
     frequency: item.frequency || null,
     duration: item.duration || null,
@@ -433,14 +439,16 @@ function assertNoDispensedPrescriptionItemsRemoved(currentItems, incomingItems) 
   }));
 
   for (const dispensedItem of dispensedItems) {
-    const matchIndex = candidates.findIndex((candidate) =>
+    const sameItem = (candidate) =>
       !candidate.consumed &&
       candidate.product_id === Number(dispensedItem.product_id) &&
       candidate.dose === (dispensedItem.dose || null) &&
       candidate.frequency === (dispensedItem.frequency || null) &&
       candidate.duration === (dispensedItem.duration || null) &&
-      candidate.route_of_administration === (dispensedItem.route_of_administration || null)
-    );
+      candidate.route_of_administration === (dispensedItem.route_of_administration || null);
+    // Con dos renglones iguales, primero el de la misma cantidad.
+    const exactIndex = candidates.findIndex((candidate) => sameItem(candidate) && candidate.quantity === Number(dispensedItem.quantity));
+    const matchIndex = exactIndex === -1 ? candidates.findIndex(sameItem) : exactIndex;
     if (matchIndex === -1) {
       throw new ApiError(
         409,
@@ -448,29 +456,19 @@ function assertNoDispensedPrescriptionItemsRemoved(currentItems, incomingItems) 
       );
     }
     candidates[matchIndex].consumed = true;
+    keptIds[matchIndex] = Number(dispensedItem.id);
   }
+  return keptIds;
 }
 
-// Migration 55: updatePrescription (and savePrescriptionForConsultation's
-// update branch) DELETE every medical_prescription_items row and reinsert the
-// full incoming set on EVERY save — see the comment on
-// assertNoDispensedPrescriptionItemsRemoved above. Immediate stock deduction
-// (insertPrescriptionItemRows below) must only ever fire once per real-world
-// prescribed line, or an unrelated edit (e.g. just fixing a typo in
-// diagnosis) would re-deduct stock for every item on every save.
-//
-// This returns, per incoming item (by index), whether it should be treated
-// as "the same line as an already-deducted current item" (skip deduction,
-// carry stock_deducted=true forward) — matched the same way
-// assertNoDispensedPrescriptionItemsRemoved matches dispensed items, but
-// keyed on product_id + quantity + item_category (dose/frequency/etc. are no
-// longer captured per item going forward, so they aren't reliable match keys
-// here). A multiset match: each already-deducted current item consumes
-// exactly one matching incoming candidate.
+// Emitir o editar una receta no mueve existencias: solo la venta descuenta (saleService.createSale).
+// Las recetas anteriores a esa regla quedaron con stock_deducted = TRUE; al editarlas, el renglon que
+// sigue igual conserva la marca y el que cambio o se quito regresa lo que habia descontado.
 function matchCarriedOverStockDeductions(currentItems, incomingItems) {
   const alreadyDeducted = (currentItems || []).filter((item) => item.stock_deducted);
   const carriedOver = incomingItems.map(() => false);
-  if (!alreadyDeducted.length) return carriedOver;
+  const released = [];
+  if (!alreadyDeducted.length) return { carriedOver, released };
 
   const candidates = incomingItems.map((item) => ({
     product_id: item.product_id === null || item.product_id === undefined ? null : Number(item.product_id),
@@ -489,42 +487,58 @@ function matchCarriedOverStockDeductions(currentItems, incomingItems) {
     if (matchIndex !== -1) {
       candidates[matchIndex].consumed = true;
       carriedOver[matchIndex] = true;
+    } else {
+      released.push(deductedItem);
     }
-    // No match found: the already-deducted item genuinely disappeared from
-    // the incoming set. Nothing to do here re: stock (its deduction already
-    // happened in the past and stands — removing a line from a receta after
-    // the fact does not "return" stock, same as the rest of this codebase
-    // never auto-reverses a sale's stock deduction on edit/void elsewhere).
   }
 
-  return carriedOver;
+  return { carriedOver, released };
 }
 
-// Shared by createPrescription/updatePrescription/savePrescriptionForConsultation
-// — inserts the resolved items and, for any item that (a) is linked to a
-// catalog product, (b) has deducts_stock = TRUE, and (c) is not a carried-over
-// already-deducted line (see matchCarriedOverStockDeductions), deducts its
-// quantity from products.stock immediately. This is a real inventory
-// movement at receta-save time — a deliberate product decision (confirmed
-// with the user) distinct from the existing "dispensar por venta" flow
-// (sale_prescription_item_links / recordPrescriptionItemDispensing in
-// saleService.js), which remains untouched and keeps applying to prescription
-// items from BEFORE this feature that rely on a later POS sale to move stock.
-// Negative stock is allowed, same convention already used for kit component
-// deduction and regular sale items (saleService.js createSale).
-async function insertPrescriptionItemRows(client, businessId, prescriptionId, resolvedItems, carriedOverFlags = []) {
+async function returnPrescriptionStock(client, businessId, items) {
+  for (const item of items) {
+    await client.query(
+      "UPDATE products SET stock = stock + $1 WHERE id = $2 AND business_id = $3",
+      [item.quantity, item.product_id, businessId]
+    );
+  }
+}
+
+// Al cancelar una receta anterior a la regla, regresa lo que desconto al emitirse.
+async function releaseCancelledPrescriptionStock(client, businessId, prescriptionId) {
+  const { rows } = await client.query(
+    "UPDATE medical_prescription_items SET stock_deducted = FALSE WHERE prescription_id = $1 AND stock_deducted RETURNING product_id, quantity",
+    [prescriptionId]
+  );
+  await returnPrescriptionStock(client, businessId, rows);
+}
+
+// Borra los renglones que se van a reemplazar. Los ya surtidos se conservan: borrarlos
+// eliminaria en cascada su registro de surtido (sale_prescription_item_links).
+async function deleteReplacedPrescriptionItems(client, prescriptionId, keptIds) {
+  const kept = keptIds.filter(Boolean);
+  const { rows } = await client.query(
+    `SELECT 1 FROM sale_prescription_item_links link
+     INNER JOIN medical_prescription_items mpi ON mpi.id = link.prescription_item_id
+     WHERE mpi.prescription_id = $1 AND mpi.id <> ALL($2::bigint[]) LIMIT 1`,
+    [prescriptionId, kept]
+  );
+  if (rows.length) throw new ApiError(409, "La receta se surtió mientras la editabas. Vuelve a abrirla.");
+  await client.query("DELETE FROM medical_prescription_items WHERE prescription_id = $1 AND id <> ALL($2::bigint[])", [prescriptionId, kept]);
+}
+
+async function insertPrescriptionItemRows(client, prescriptionId, resolvedItems, carriedOverFlags = [], keptIds = []) {
   for (let index = 0; index < resolvedItems.length; index += 1) {
     const item = resolvedItems[index];
-    const alreadyDeducted = Boolean(carriedOverFlags[index]);
-    const shouldDeductNow = !alreadyDeducted && item.deducts_stock && item.product_id !== null;
-
-    if (shouldDeductNow) {
+    if (keptIds[index]) {
       await client.query(
-        "UPDATE products SET stock = stock - $1 WHERE id = $2 AND business_id = $3",
-        [item.quantity, item.product_id, businessId]
+        `UPDATE medical_prescription_items
+         SET notes = $1, item_category = $2, quantity = $3, deducts_stock = $4, stock_deducted = $5
+         WHERE id = $6 AND prescription_id = $7`,
+        [item.notes, item.item_category, item.quantity, item.deducts_stock, Boolean(carriedOverFlags[index]), keptIds[index], prescriptionId]
       );
+      continue;
     }
-
     await client.query(
       `INSERT INTO medical_prescription_items (
         prescription_id, product_id, medication_name_snapshot, presentation_snapshot, dose, frequency, duration,
@@ -545,7 +559,7 @@ async function insertPrescriptionItemRows(client, businessId, prescriptionId, re
         item.item_category,
         item.quantity,
         item.deducts_stock,
-        shouldDeductNow || alreadyDeducted
+        Boolean(carriedOverFlags[index])
       ]
     );
   }
@@ -1705,10 +1719,13 @@ async function savePrescriptionForConsultation({ prescriptionPayload, patientId,
 
   let prescriptionRow;
   let carriedOverFlags = [];
+  let keptIds = [];
   if (existing) {
     const currentDetail = await getPrescriptionDetail(existing.id, actor);
-    assertNoDispensedPrescriptionItemsRemoved(currentDetail.items, resolvedItems);
-    carriedOverFlags = matchCarriedOverStockDeductions(currentDetail.items, resolvedItems);
+    keptIds = assertNoDispensedPrescriptionItemsRemoved(currentDetail.items, resolvedItems);
+    const { carriedOver, released } = matchCarriedOverStockDeductions(currentDetail.items, resolvedItems);
+    carriedOverFlags = carriedOver;
+    await returnPrescriptionStock(client, businessId, released);
 
     const { rows } = await client.query(
       `UPDATE medical_prescriptions
@@ -1717,7 +1734,7 @@ async function savePrescriptionForConsultation({ prescriptionPayload, patientId,
        RETURNING *`,
       [data.diagnosis, data.indications, data.historia_clinica, data.status, actor.id, existing.id, businessId]
     );
-    await client.query("DELETE FROM medical_prescription_items WHERE prescription_id = $1", [existing.id]);
+    await deleteReplacedPrescriptionItems(client, existing.id, keptIds);
     prescriptionRow = rows[0];
   } else {
     const { rows } = await client.query(
@@ -1731,7 +1748,8 @@ async function savePrescriptionForConsultation({ prescriptionPayload, patientId,
     prescriptionRow = rows[0];
   }
 
-  await insertPrescriptionItemRows(client, businessId, prescriptionRow.id, resolvedItems, carriedOverFlags);
+  await insertPrescriptionItemRows(client, prescriptionRow.id, resolvedItems, carriedOverFlags, keptIds);
+  if (data.status === "cancelled") await releaseCancelledPrescriptionStock(client, businessId, prescriptionRow.id);
 
   if (existing) {
     await syncPrescriptionToHealthcareOnUpdate(prescriptionRow, actor, client);
@@ -2059,9 +2077,7 @@ async function createPrescription(payload, actor) {
     );
 
     const prescription = rows[0];
-    // Brand new prescription — nothing to carry over, every eligible item
-    // deducts stock now (see insertPrescriptionItemRows).
-    await insertPrescriptionItemRows(client, businessId, prescription.id, resolvedItems, []);
+    await insertPrescriptionItemRows(client, prescription.id, resolvedItems);
 
     // Fase 5: mirror into healthcare.prescriptions/healthcare.prescription_items.
     // Auto-heal the patient's own mirror first — same reasoning as
@@ -2099,7 +2115,7 @@ async function updatePrescription(id, payload, actor) {
   // always DELETEs every medical_prescription_items row and reinserts the
   // incoming set (see the DELETE below), so this must catch an omitted/altered
   // dispensed item before that DELETE ever runs, not after.
-  assertNoDispensedPrescriptionItemsRemoved(current.items, data.items);
+  const keptIds = assertNoDispensedPrescriptionItemsRemoved(current.items, data.items);
   const businessId = requireActorBusinessId(actor);
   const client = await pool.connect();
 
@@ -2128,12 +2144,11 @@ async function updatePrescription(id, payload, actor) {
        RETURNING *`,
       [data.patient_id, data.consultation_id, data.diagnosis, data.indications, data.historia_clinica, data.status, actor.id, id, businessId]
     );
-    await client.query("DELETE FROM medical_prescription_items WHERE prescription_id = $1", [id]);
-    // Carry-over match against `current` (fetched before BEGIN) — an item
-    // that already deducted stock in a previous save must not deduct again
-    // just because this update's delete+reinsert cycle touches every row.
-    const carriedOverFlags = matchCarriedOverStockDeductions(current.items, resolvedItems);
-    await insertPrescriptionItemRows(client, businessId, id, resolvedItems, carriedOverFlags);
+    await deleteReplacedPrescriptionItems(client, id, keptIds);
+    const { carriedOver, released } = matchCarriedOverStockDeductions(current.items, resolvedItems);
+    await returnPrescriptionStock(client, businessId, released);
+    await insertPrescriptionItemRows(client, id, resolvedItems, carriedOver, keptIds);
+    if (data.status === "cancelled") await releaseCancelledPrescriptionStock(client, businessId, id);
 
     const prescriptionRow = rows[0];
 
@@ -2185,6 +2200,7 @@ async function setPrescriptionStatus(id, status, actor) {
        RETURNING *`,
       [nextStatus, actor.id, id, businessId]
     );
+    if (nextStatus === "cancelled") await releaseCancelledPrescriptionStock(client, businessId, id);
 
     // Fase 5: this status-only path bypasses updatePrescription entirely, but
     // healthcare.prescriptions.issue_status must still track it — otherwise a

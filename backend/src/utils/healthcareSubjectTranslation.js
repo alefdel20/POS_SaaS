@@ -1381,6 +1381,9 @@ async function updatePrescriptionMirror(fields, businessId, sourcePrescriptionId
 // than pretending a stable per-item identity exists to update against. Safe
 // to call on create too (the DELETE simply matches zero rows).
 //
+// Exception: dispensed items. healthcare.dispensing_logs references them, and
+// clinicalService keeps their public id across edits, so they are updated in place.
+//
 // prescribed_quantity is always 1 with metadata.assumed=true — confirmed
 // against the live schema (infra/postgres/15-clinical-prescriptions-phase2.sql
 // and backend/src/db/init.js): medical_prescription_items has no quantity
@@ -1390,7 +1393,12 @@ async function updatePrescriptionMirror(fields, businessId, sourcePrescriptionId
 // path yet (see migration 41).
 async function syncPrescriptionItemsToHealthcare(prescriptionMirrorId, businessId, publicPrescriptionRow, actorId, client) {
   await client.query(
-    "DELETE FROM healthcare.prescription_items WHERE prescription_id = $1 AND business_id = $2",
+    `DELETE FROM healthcare.prescription_items item
+     WHERE item.prescription_id = $1 AND item.business_id = $2
+       AND NOT EXISTS (
+         SELECT 1 FROM healthcare.dispensing_logs log
+         WHERE log.prescription_item_id = item.id AND log.business_id = item.business_id
+       )`,
     [prescriptionMirrorId, businessId]
   );
 
@@ -1404,6 +1412,16 @@ async function syncPrescriptionItemsToHealthcare(prescriptionMirrorId, businessI
 
   for (const item of items) {
     lineNumber += 1;
+
+    // Dose/product of a dispensed item cannot change (assertNoDispensedPrescriptionItemsRemoved).
+    const { rows: keptRows } = await client.query(
+      `UPDATE healthcare.prescription_items
+       SET line_number = $1, instructions = $2, status = $3, updated_by = $4
+       WHERE source_prescription_item_id = $5 AND prescription_id = $6 AND business_id = $7
+       RETURNING id`,
+      [lineNumber, item.notes || "", itemStatus, actorId, item.id, prescriptionMirrorId, businessId]
+    );
+    if (keptRows.length) continue;
 
     const { rows: catalogRows } = await client.query(
       "SELECT id FROM healthcare.medication_catalog WHERE product_id = $1 AND business_id = $2",

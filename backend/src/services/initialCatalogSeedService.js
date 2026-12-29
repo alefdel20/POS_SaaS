@@ -1,5 +1,5 @@
 const pool = require("../db/pool");
-const { normalizePosType } = require("../utils/business");
+const { isClinicalPos, normalizePosType } = require("../utils/business");
 const initialCatalogs = require("../data/initialCatalogs.json");
 const { SALE_UNITS } = require("../constants/saleUnits");
 // products.barcode is NOT NULL in production schemas built from infra/postgres/01-schema.sql;
@@ -20,8 +20,8 @@ const POS_TYPES_WITH_GUIDED_BUNDLE = ["Papeleria", "Tienda", "Tlapaleria"];
 // aparezca en los catalogos Alimentos/Accesorios/Medicamentos e insumos del
 // sidebar — el backfill de enum en init.js excluye explicitamente este SKU
 // para que ese NULL no se sobreescriba en cada arranque (ver migracion 58).
-const VETERINARY_CONSULTATION_SKU = "SERV-CONSULTA";
-const VETERINARY_CONSULTATION_STOCK = 999999;
+const CONSULTATION_SKU = "SERV-CONSULTA";
+const CONSULTATION_STOCK = 999999;
 
 function stripAccents(value) {
   return String(value || "")
@@ -110,19 +110,19 @@ async function markSeedRun(client, { businessId, catalogKey = null, insertedCoun
 }
 
 // Independiente del catalogo prediseñado (Alimentos/Accesorios/Medicamentos):
-// corre para CUALQUIER negocio Veterinaria, incluido Vargas (la exclusion de
+// corre para CUALQUIER negocio con consultorio, incluido Vargas (la exclusion de
 // Vargas es solo sobre el catalogo de productos fisicos, no sobre este
 // producto-servicio). sku es unico por business_id (uq_products_business_sku,
 // indice parcial WHERE sku IS NOT NULL en init.js), asi que es seguro repetir
 // el mismo SKU "SERV-CONSULTA" entre distintos negocios.
-async function seedVeterinaryConsultationProduct(client, business) {
+async function seedConsultationProduct(client, business) {
   const businessId = Number(business.id);
   const rawPosType = normalizePosType(business?.pos_type) || String(business?.pos_type || "").trim();
-  if (rawPosType !== "Veterinaria") return;
+  if (!isClinicalPos(rawPosType)) return;
 
   const { rows: existingRows } = await client.query(
     `SELECT id FROM products WHERE business_id = $1 AND UPPER(sku) = UPPER($2)`,
-    [businessId, VETERINARY_CONSULTATION_SKU]
+    [businessId, CONSULTATION_SKU]
   );
   if (existingRows.length > 0) return;
 
@@ -133,13 +133,13 @@ async function seedVeterinaryConsultationProduct(client, business) {
       stock, stock_minimo, stock_maximo, status, catalog_type, is_active, business_id
     ) VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $7, 0, 0, 'activo', NULL, TRUE, $8)`,
     [
-      "Consulta veterinaria",
-      VETERINARY_CONSULTATION_SKU,
+      rawPosType === "Veterinaria" ? "Consulta veterinaria" : "Consulta",
+      CONSULTATION_SKU,
       barcode,
       "Servicios",
       "",
       "pieza",
-      VETERINARY_CONSULTATION_STOCK,
+      CONSULTATION_STOCK,
       businessId
     ]
   );
@@ -149,7 +149,7 @@ async function seedInitialCatalogForBusiness(client, business) {
   const businessId = Number(business.id);
   const businessName = String(business.name || "").trim();
 
-  await seedVeterinaryConsultationProduct(client, business);
+  await seedConsultationProduct(client, business);
 
   if (isVargasBusiness(business)) {
     await markSeedRun(client, {
@@ -260,6 +260,16 @@ async function seedInitialCatalogForBusiness(client, business) {
 // the savepoint (no initial_catalog_seed_runs row, so the startup seed retries it later)
 // and returns null; the caller's business stays intact.
 async function seedInitialCatalogInSavepoint(client, business, logPrefix = "[INITIAL-CATALOG-SEED]") {
+  // En su propio savepoint: si el catalogo falla, el negocio conserva "Consulta" y puede cobrarla.
+  await client.query("SAVEPOINT consultation_product_seed");
+  try {
+    await seedConsultationProduct(client, business);
+    await client.query("RELEASE SAVEPOINT consultation_product_seed");
+  } catch (error) {
+    await client.query("ROLLBACK TO SAVEPOINT consultation_product_seed");
+    console.error(`${logPrefix} Consultation product seed failed for business ${business?.id}: ${error.message}`);
+  }
+
   await client.query("SAVEPOINT initial_catalog_seed");
   try {
     const result = await seedInitialCatalogForBusiness(client, business);
@@ -315,7 +325,7 @@ async function seedInitialCatalogsForExistingBusinesses() {
 
 module.exports = {
   POS_TYPES_WITH_GUIDED_BUNDLE,
-  seedVeterinaryConsultationProduct,
+  seedConsultationProduct,
   seedInitialCatalogForBusiness,
   seedInitialCatalogInSavepoint,
   seedInitialCatalogsForExistingBusinesses

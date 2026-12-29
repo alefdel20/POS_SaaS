@@ -94,9 +94,16 @@ export function PrescriptionCheckoutPage() {
 
             const warnings: string[] = [];
             const resolved: ResolvedMedicationItem[] = [];
-            for (const item of prescriptionDetail.items) {
+            if (prescriptionDetail.status === "cancelled") {
+              warnings.push("Esta receta está cancelada: sus medicamentos no se pueden surtir.");
+            }
+            for (const item of prescriptionDetail.status === "cancelled" ? [] : prescriptionDetail.items) {
               if (item.product_id === null) {
                 warnings.push(`El medicamento recetado "${item.medication_name_snapshot}" es libre (sin producto de catalogo) y no se puede agregar al cobro.`);
+                continue;
+              }
+              if ((item.pending_quantity ?? 1) <= 0) {
+                warnings.push(`"${item.medication_name_snapshot}" ya se surtió completo en esta receta.`);
                 continue;
               }
               try {
@@ -149,7 +156,7 @@ export function PrescriptionCheckoutPage() {
 
   const medicationsTotal = useMemo(
     () => medicationItems.reduce((sum, { item, product }) => {
-      const quantity = item.quantity ?? 1;
+      const quantity = item.pending_quantity ?? item.quantity ?? 1;
       const unitPrice = product.effective_price ?? product.price;
       return sum + quantity * unitPrice;
     }, 0),
@@ -180,7 +187,7 @@ export function PrescriptionCheckoutPage() {
   function buildMedicationItemsPayload(): SaleItemPayload[] {
     return medicationItems.map(({ item, product }) => ({
       product_id: product.id,
-      quantity: item.quantity ?? 1,
+      quantity: item.pending_quantity ?? item.quantity ?? 1,
       unit_price: product.effective_price ?? product.price,
       prescription_item_id: item.id
     }));
@@ -225,7 +232,7 @@ export function PrescriptionCheckoutPage() {
         token,
         body: JSON.stringify({
           idempotency_key: saleKeyRef.current,
-          prescription_id: prescriptionId || undefined,
+          prescription_id: (prescription?.status !== "cancelled" && prescriptionId) || undefined,
           payment_method: paymentMethod,
           cash_received: paymentMethod === "cash" ? cashReceivedAmount : undefined,
           sale_type: "ticket",
@@ -331,8 +338,8 @@ export function PrescriptionCheckoutPage() {
               {medicationItems.map(({ item, product }) => (
                 <tr key={item.id}>
                   <td>{product.name}</td>
-                  <td>{item.quantity ?? 1}</td>
-                  <td>{currency((product.effective_price ?? product.price) * (item.quantity ?? 1))}</td>
+                  <td>{item.pending_quantity ?? item.quantity ?? 1}</td>
+                  <td>{currency((product.effective_price ?? product.price) * (item.pending_quantity ?? item.quantity ?? 1))}</td>
                 </tr>
               ))}
               {!medicationItems.length ? (

@@ -146,5 +146,6 @@ module.exports = {
   usesHumanPatientsOnly,
   isPharmacyClinicPos,
   controlsStock,
-  isClinicalPos
+  isClinicalPos,
+  CLINICAL_POS_TYPES
 };

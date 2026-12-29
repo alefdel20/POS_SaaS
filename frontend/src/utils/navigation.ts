@@ -1,8 +1,8 @@
 import type { PosType } from "../types";
-import { canAccessBusinesses, canAccessClinical, canAccessDailyCut, canAccessFinancialDashboard, canAccessInvoices, canAccessRestaurantKds, canAccessRestaurantStaff, canAccessSales, canViewUsers, isManagementRole, normalizeRole, ROLE_MANAGER } from "./roles";
-import { getClinicalPatientLabel, getHealthcareSidebarTitle, hidesAesthetics, usesPatientLabel, usesHumanPatientsOnly } from "./pos";
+import { canAccessAppointments, canAccessBusinesses, canAccessClinical, canAccessDailyCut, canAccessFinancialDashboard, canAccessInvoices, canAccessRestaurantKds, canAccessRestaurantStaff, canAccessSales, canViewUsers, isManagementRole, normalizeRole, ROLE_MANAGER } from "./roles";
+import { getClinicalPatientLabel, getHealthcareSidebarTitle, hidesAesthetics, isClinicalPos, usesPatientLabel, usesHumanPatientsOnly } from "./pos";
 
-export type SidebarRoleGroup = "sales" | "users" | "dailyCut" | "management" | "gerente" | "clinical" | "profile" | "invoices" | "businesses" | "financialDashboard" | "restaurantStaff" | "kitchen" | "all";
+export type SidebarRoleGroup = "sales" | "users" | "dailyCut" | "management" | "gerente" | "clinical" | "appointments" | "profile" | "invoices" | "businesses" | "financialDashboard" | "restaurantStaff" | "kitchen" | "all";
 
 export type SidebarMenuItem = {
   label: string;
@@ -44,10 +44,9 @@ const ADMIN_LINKS: SidebarMenuItem[] = [
   { label: "Perfil", to: "/profile", roles: "profile", activeMatch: ["/profile", "/retail/admin/profile", "/health/admin/profile", "/health/doctor/profile"] }
 ];
 
-// Exclusivo de Veterinaria (filtrado en filterByBusinessContext) - no vive en
-// ADMIN_LINKS porque ese array es compartido entre retail y healthcare, y este
-// item no aplica a ningun otro giro (ni siquiera al resto de healthcare).
-const VETERINARY_PRESCRIPTION_CHECKOUT_LINK: SidebarMenuItem = {
+// Solo giros con consultorio (filtrado en filterByBusinessContext): no vive en ADMIN_LINKS
+// porque ese array se comparte con retail.
+const PRESCRIPTION_CHECKOUT_LINK: SidebarMenuItem = {
   label: "Recetas pendientes de cobro",
   to: "/prescription-checkout-requests",
   roles: "dailyCut",
@@ -82,6 +81,7 @@ function isRoleAllowed(role?: string | null, roleGroup: SidebarRoleGroup = "all"
   if (roleGroup === "management") return isManagementRole(role);
   if (roleGroup === "gerente") return isManagementRole(role) || normalizeRole(role) === ROLE_MANAGER;
   if (roleGroup === "clinical") return canAccessClinical(role);
+  if (roleGroup === "appointments") return canAccessAppointments(role);
   // Perfil y Alertas: gerente excluido (sin datos bancarios ni de suscripción).
   if (roleGroup === "profile") return isManagementRole(role) || normalizeRole(role) === "clinico";
   if (roleGroup === "invoices") return canAccessInvoices(role);
@@ -94,7 +94,7 @@ function filterByBusinessContext(items: SidebarMenuItem[], posType?: string | nu
   const shouldHideAesthetics = hidesAesthetics(posType);
   const patientLabelOnly = usesPatientLabel(posType);
   const humanPatientsOnly = usesHumanPatientsOnly(posType);
-  const isNotVeterinaria = posType !== "Veterinaria";
+  const hasConsultingRoom = isClinicalPos(posType);
 
   return items
     .map((item) => {
@@ -103,8 +103,9 @@ function filterByBusinessContext(items: SidebarMenuItem[], posType?: string | nu
 
       if (shouldHideAesthetics && nextItem.to === "/health/appointments/estetica") return null;
       if (patientLabelOnly && nextItem.to === "/health/clients") return null;
-      if (isNotVeterinaria && nextItem.to === "/prescription-checkout-requests") return null;
+      if (!hasConsultingRoom && nextItem.to === "/prescription-checkout-requests") return null;
       if (normalizeRole(role) === "cajero") {
+        if (!hasConsultingRoom && nextItem.to === "/health/appointments/medica") return null;
         if (
           nextItem.to === "/products/restock"
           || nextItem.to === "/retail/products/restock"
@@ -314,7 +315,7 @@ export function getSidebarSectionsForVertical(posType?: string | null, role?: st
               label: "Citas",
               children: [
                 { label: "Estetica", to: "/health/appointments/estetica", roles: "clinical", activeMatch: ["/health/appointments/estetica"] },
-                { label: "Medica", to: "/health/appointments/medica", roles: "clinical", activeMatch: withAlias("/health/appointments/medica", "/medical-appointments") }
+                { label: "Medica", to: "/health/appointments/medica", roles: "appointments", activeMatch: withAlias("/health/appointments/medica", "/medical-appointments") }
               ]
             },
             {
@@ -356,7 +357,7 @@ export function getSidebarSectionsForVertical(posType?: string | null, role?: st
         {
           label: "Administracion",
           children: [
-            ...[...getAdminLinksByRole(role), VETERINARY_PRESCRIPTION_CHECKOUT_LINK]
+            ...[...getAdminLinksByRole(role), PRESCRIPTION_CHECKOUT_LINK]
               .filter((item) => item.label !== "Calendario")
               .map((item) => ({
                 ...item,

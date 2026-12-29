@@ -4,7 +4,7 @@ const ApiError = require("../utils/ApiError");
 const userService = require("../services/userService");
 const { normalizeRole } = require("../utils/roles");
 const { requireActorBusinessId } = require("../utils/tenant");
-const { controlsStock } = require("../utils/business");
+const { controlsStock, isClinicalPos, CLINICAL_POS_TYPES } = require("../utils/business");
 const { assertBusinessAccessAllowed } = require("../services/businessSubscriptionService");
 
 async function requireAuth(req, res, next) {
@@ -135,18 +135,33 @@ function requireStockControl(req, res, next) {
   next();
 }
 
+function hasClinicalAccess(user) {
+  return ["superusuario", "admin", "clinico"].includes(normalizeRole(user?.role) || "");
+}
+
 function requireClinicalAccess(req, res, next) {
   if (!req.user) {
     return next(new ApiError(401, "Autenticación requerida"));
   }
 
-  const userRole = normalizeRole(req.user.role);
-  if (!["superusuario", "admin", "clinico"].includes(userRole || "")) {
+  if (!hasClinicalAccess(req.user)) {
     return next(new ApiError(403, "Acceso denegado"));
   }
 
   next();
 }
+
+// Acceso clinico, mas los roles de caja indicados solo en giros con consultorio.
+function requireClinicalAccessOr(roles) {
+  return (req, res, next) => {
+    if (req.user && isClinicalPos(req.user.pos_type) && roles.includes(normalizeRole(req.user.role))) {
+      return next();
+    }
+    return requireClinicalAccess(req, res, next);
+  };
+}
+
+const requireClinicalPos = requirePosType([...CLINICAL_POS_TYPES]);
 
 module.exports = {
   requireAuth,
@@ -154,4 +169,7 @@ module.exports = {
   requirePosType,
   requireStockControl,
   requireClinicalAccess,
+  requireClinicalAccessOr,
+  requireClinicalPos,
+  hasClinicalAccess,
 };

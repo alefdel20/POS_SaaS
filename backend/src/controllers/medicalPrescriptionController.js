@@ -2,6 +2,7 @@ const { body, param, query } = require("express-validator");
 const asyncHandler = require("../utils/asyncHandler");
 const validateRequest = require("../middleware/validateRequest");
 const clinicalService = require("../services/clinicalService");
+const { hasClinicalAccess } = require("../middleware/authMiddleware");
 const { PRESCRIPTION_STATUSES } = require("../utils/domainEnums");
 
 const prescriptionItemValidation = [
@@ -58,7 +59,11 @@ const listPrescriptions = asyncHandler(async (req, res) => {
 });
 
 const getPrescriptionDetail = asyncHandler(async (req, res) => {
-  res.json(await clinicalService.getPrescriptionDetail(Number(req.params.id), req.user));
+  const prescription = await clinicalService.getPrescriptionDetail(Number(req.params.id), req.user);
+  if (hasClinicalAccess(req.user)) return res.json(prescription);
+  // Caja cobra medicamentos: sin diagnostico, indicaciones ni historia clinica.
+  const { id, business_id, patient_id, patient_name, consultation_id, status, items, linked_sales } = prescription;
+  return res.json({ id, business_id, patient_id, patient_name, consultation_id, status, items, linked_sales });
 });
 
 const createPrescription = asyncHandler(async (req, res) => {

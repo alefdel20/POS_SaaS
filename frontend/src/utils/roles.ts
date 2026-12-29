@@ -16,6 +16,7 @@ export const ROUTE_ROLES = {
   management: [ROLE_SUPERUSER, ROLE_ADMIN] as const,
   gerente: [ROLE_SUPERUSER, ROLE_ADMIN, ROLE_MANAGER] as const,
   clinical: [ROLE_SUPERUSER, ROLE_ADMIN, ROLE_CLINICAL] as const,
+  appointments: [ROLE_SUPERUSER, ROLE_ADMIN, ROLE_CLINICAL, ROLE_CASHIER] as const,
   invoices: [ROLE_SUPERUSER, ROLE_ADMIN, ROLE_SUPPORT] as const,
   businesses: [ROLE_SUPERUSER] as const,
   financialDashboard: [ROLE_SUPERUSER] as const,
@@ -43,6 +44,11 @@ export function canApplyDiscount(role?: string | null) {
 
 export function canAccessClinical(role?: string | null) {
   return hasAnyRole(role, ROUTE_ROLES.clinical);
+}
+
+// Agenda: caja pasa pacientes con el doctor.
+export function canAccessAppointments(role?: string | null) {
+  return hasAnyRole(role, ROUTE_ROLES.appointments);
 }
 
 export function canViewUsers(role?: string | null) {

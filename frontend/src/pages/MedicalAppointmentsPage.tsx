@@ -8,6 +8,7 @@ import type { ClinicalAppointment, ClinicalConsultation, User } from "../types";
 import { shortDate } from "../utils/format";
 import { getAppointmentAreaFromPath } from "../utils/navigation";
 import { hidesAesthetics, isPharmacyClinicPos } from "../utils/pos";
+import { canAccessClinical } from "../utils/roles";
 
 type AppointmentFormState = {
   doctor_user_id: string;
@@ -67,6 +68,8 @@ function getDoctorStatusBadge(status?: string | null) {
 
 export function MedicalAppointmentsPage() {
   const { token, user } = useAuth();
+  // Caja agenda y consulta citas; editar, consultas e historial son del equipo clinico.
+  const isClinicalUser = canAccessClinical(user?.role);
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -195,14 +198,14 @@ export function MedicalAppointmentsPage() {
   }, [selectedId, token, dateFilter, mode, setSearchParams]);
 
   useEffect(() => {
-    if (!token || !detail?.id) {
+    if (!token || !detail?.id || !isClinicalUser) {
       setLinkedConsultationId(null);
       return;
     }
     apiRequest<ClinicalConsultation[]>(`/medical-consultations?appointment_id=${detail.id}`, { token })
       .then((response) => setLinkedConsultationId(response[0]?.id ?? null))
       .catch(() => setLinkedConsultationId(null));
-  }, [detail?.id, token]);
+  }, [detail?.id, isClinicalUser, token]);
 
   useEffect(() => {
     if (mode !== "edit" || !detail) return;
@@ -268,7 +271,6 @@ export function MedicalAppointmentsPage() {
           doctor_user_id: form.doctor_user_id ? Number(form.doctor_user_id) : undefined
         })
       });
-      setInfo(mode === "edit" ? "Cita actualizada correctamente" : "Cita creada correctamente");
       await loadAppointments();
       await loadDoctors();
       if (mode === "edit" && selectedId) {
@@ -276,6 +278,7 @@ export function MedicalAppointmentsPage() {
       } else {
         startCreate(form.appointment_date, form.doctor_user_id);
       }
+      setInfo(mode === "edit" ? "Cita actualizada correctamente" : "Cita creada correctamente");
     } catch (saveError) {
       const message = saveError instanceof Error ? saveError.message : "No fue posible guardar la cita";
       setError(message.includes("El doctor ya tiene una cita programada en ese horario")
@@ -431,7 +434,7 @@ export function MedicalAppointmentsPage() {
             <h2>{mode === "edit" ? "Editar cita" : "Nueva cita"}</h2>
             <p className="muted">El backend valida negocio, doctor y empalmes. Aqui solo dejamos el flujo mas claro para operar.</p>
           </div>
-          {detail ? <button className="button ghost" onClick={startEdit} type="button">Editar</button> : null}
+          {detail && isClinicalUser ? <button className="button ghost" onClick={startEdit} type="button">Editar</button> : null}
         </div>
         <form className="grid-form" onSubmit={handleSubmit}>
           <NameAutocomplete kind="patient" label="Paciente" onChange={setPatientValue} required token={token} value={patientValue} />
@@ -527,7 +530,7 @@ export function MedicalAppointmentsPage() {
             <p><strong>Paciente:</strong> {detail.patient_name}</p>
             <p>
               <strong>Responsable:</strong>{" "}
-              {detail.client_name || <AssignPatientResponsible onAssigned={() => loadDetail(detail.id)} patientId={detail.patient_id} token={token} />}
+              {detail.client_name || (isClinicalUser ? <AssignPatientResponsible onAssigned={() => loadDetail(detail.id)} patientId={detail.patient_id} token={token} /> : "Sin responsable")}
             </p>
             <p><strong>Fecha:</strong> {shortDate(detail.appointment_date)}</p>
             <p><strong>Horario:</strong> {formatTimeRange(detail.start_time, detail.end_time)}</p>
@@ -535,7 +538,7 @@ export function MedicalAppointmentsPage() {
             <p><strong>Doctor:</strong> {detail.doctor_name || "-"}</p>
             <p><strong>Especialidad:</strong> {detail.specialty || "-"}</p>
             <p><strong>Estado:</strong> {detail.status}</p>
-            <div className="inline-actions">
+            {isClinicalUser ? <div className="inline-actions">
               <button
                 className="button ghost"
                 onClick={() => navigate(linkedConsultationId
@@ -546,7 +549,7 @@ export function MedicalAppointmentsPage() {
                 {linkedConsultationId ? "Ir a consulta medica" : "Crear consulta desde esta cita"}
               </button>
               <button className="button ghost" onClick={() => navigate(`/patients?patient=${detail.patient_id}`)} type="button">Ver historial medico</button>
-            </div>
+            </div> : null}
           </div>
         ) : (
           <div className="empty-state-card">

@@ -2,6 +2,7 @@ const { body, param, query } = require("express-validator");
 const asyncHandler = require("../utils/asyncHandler");
 const validateRequest = require("../middleware/validateRequest");
 const clinicalService = require("../services/clinicalService");
+const { hasClinicalAccess } = require("../middleware/authMiddleware");
 
 const listValidation = [
   query("search").optional().trim(),
@@ -62,7 +63,11 @@ const statusValidation = [
 ];
 
 const listPatients = asyncHandler(async (req, res) => {
-  res.json(await clinicalService.listPatients(req.query, req.user));
+  const patients = await clinicalService.listPatients(req.query, req.user);
+  // Caja solo necesita identificar al paciente: sin alergias, notas ni antecedentes.
+  res.json(hasClinicalAccess(req.user) ? patients : patients.map(({ id, name, phone, client_id, client_name, client_phone, is_active }) => (
+    { id, name, phone, client_id, client_name, client_phone, is_active }
+  )));
 });
 
 const getPatientDetail = asyncHandler(async (req, res) => {
