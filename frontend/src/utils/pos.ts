@@ -126,6 +126,22 @@ export function getPrescriptionClientLabel(posType?: string | null, fallback = "
   return isVeterinaryPos(posType) ? "Tutor" : fallback;
 }
 
+// Se guarda "Macho"/"Hembra" en todos los giros (asi lo valida la API); solo cambia lo que se lee.
+export function getSexLabel(sex?: string | null, posType?: string | null) {
+  if (!usesHumanPatientsOnly(posType)) return sex || "-";
+  if (sex === "Macho") return "Masculino";
+  if (sex === "Hembra") return "Femenino";
+  return sex || "-";
+}
+
+export function getClinicalRecordLabel(posType?: string | null) {
+  return usesHumanPatientsOnly(posType) ? "Expediente" : "Carnet";
+}
+
+export function getClinicalEvolutionLabel(posType?: string | null) {
+  return usesHumanPatientsOnly(posType) ? "Evolucion clinica" : "Cardex";
+}
+
 export function getHealthcareSidebarTitle(posType?: string | null) {
   return isVeterinaryPos(posType) ? "Area Salud / Veterinaria" : "Area Salud";
 }

@@ -3,6 +3,7 @@ import { type RefObject, useEffect, useState } from "react";
 import { apiRequest } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import type { AuthResponse, ProductUpdateRequestPendingSummary } from "../types";
+import { getPosTypeLabel } from "../utils/pos";
 import { isManagementRole } from "../utils/roles";
 import { getRoleLabel } from "../utils/uiLabels";
 import { BranchSelector } from "./BranchSelector";
@@ -17,7 +18,7 @@ type HeaderProps = {
 export function Header({ isSidebarOpen, onMenuToggle, menuToggleRef, showMenuToggle = true }: HeaderProps) {
   const { token, user, logout, setSession } = useAuth();
   const [pendingSummary, setPendingSummary] = useState<ProductUpdateRequestPendingSummary | null>(null);
-  const headerTitle = user?.business_pos_type || "POS";
+  const headerTitle = user?.business_pos_type ? getPosTypeLabel(user.business_pos_type) : "POS";
   const approvalsPath = user?.pos_type === "Veterinaria"
     || user?.pos_type === "Dentista"
     || user?.pos_type === "Farmacia"

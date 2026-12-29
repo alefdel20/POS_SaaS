@@ -1,6 +1,6 @@
 import type { PosType } from "../types";
 import { canAccessAppointments, canAccessBusinesses, canAccessClinical, canAccessDailyCut, canAccessFinancialDashboard, canAccessInvoices, canAccessRestaurantKds, canAccessRestaurantStaff, canAccessSales, canViewUsers, isManagementRole, normalizeRole, ROLE_MANAGER } from "./roles";
-import { getClinicalPatientLabel, getHealthcareSidebarTitle, hidesAesthetics, isClinicalPos, usesPatientLabel, usesHumanPatientsOnly } from "./pos";
+import { getClinicalClientLabel, getClinicalEvolutionLabel, getClinicalPatientLabel, getClinicalRecordLabel, getHealthcareSidebarTitle, hidesAesthetics, isClinicalPos, isVeterinaryPos, usesPatientLabel, usesHumanPatientsOnly } from "./pos";
 
 export type SidebarRoleGroup = "sales" | "users" | "dailyCut" | "management" | "gerente" | "clinical" | "appointments" | "profile" | "invoices" | "businesses" | "financialDashboard" | "restaurantStaff" | "kitchen" | "all";
 
@@ -227,7 +227,7 @@ export function getDefaultRouteForUser(role?: string | null, posType?: string | 
 
   const managementHome = vertical === "healthcare" ? "/health/admin/summary" : "/retail/admin/summary";
   const salesHome = vertical === "healthcare"
-    ? (isPharmacyPos(posType) ? "/health/sales" : "/health/sales/food")
+    ? (usesUnifiedCatalog(posType) ? "/health/sales" : "/health/sales/food")
     : "/retail/sales";
   if (normalizeRole(role) === "clinico") {
     return "/health/patients";
@@ -235,10 +235,11 @@ export function getDefaultRouteForUser(role?: string | null, posType?: string | 
   return isManagementRole(role) ? managementHome : salesHome;
 }
 
-const PHARMACY_POS_TYPES = new Set<PosType>(["Farmacia", "FarmaciaConsultorio", "ClinicaChica"]);
+// Un solo catalogo "Productos"; Alimentos/Accesorios/Medicamentos por separado es de veterinaria.
+const UNIFIED_CATALOG_POS_TYPES = new Set<PosType>(["Farmacia", "FarmaciaConsultorio", "ClinicaChica", "Dentista"]);
 
-function isPharmacyPos(posType?: string | null) {
-  return PHARMACY_POS_TYPES.has((posType || "Otro") as PosType);
+function usesUnifiedCatalog(posType?: string | null) {
+  return UNIFIED_CATALOG_POS_TYPES.has((posType || "Otro") as PosType);
 }
 
 export function getSidebarSectionsForVertical(posType?: string | null, role?: string | null, canShowCreditCollections = true, canShowAlerts = true): SidebarMenuSection[] {
@@ -273,7 +274,7 @@ export function getSidebarSectionsForVertical(posType?: string | null, role?: st
     {
       title: getHealthcareSidebarTitle(posType),
       items: [
-        ...(isPharmacyPos(posType) ? [
+        ...(usesUnifiedCatalog(posType) ? [
           {
             label: "Productos",
             children: [
@@ -327,8 +328,8 @@ export function getSidebarSectionsForVertical(posType?: string | null, role?: st
             {
               label: "Historial medico",
               children: [
-                { label: "Carnet", to: "/health/medical-history/carnet", roles: "clinical", activeMatch: withAlias("/health/medical-history/carnet", "/medical-history") },
-                { label: "Cardex", to: "/health/medical-history/cardex", roles: "clinical", activeMatch: ["/health/medical-history/cardex"] }
+                { label: getClinicalRecordLabel(posType), to: "/health/medical-history/carnet", roles: "clinical", activeMatch: withAlias("/health/medical-history/carnet", "/medical-history") },
+                { label: getClinicalEvolutionLabel(posType), to: "/health/medical-history/cardex", roles: "clinical", activeMatch: ["/health/medical-history/cardex"] }
               ]
             },
             {
@@ -342,7 +343,7 @@ export function getSidebarSectionsForVertical(posType?: string | null, role?: st
         {
           label: "Clientes y pacientes",
           children: [
-            { label: "Clientes / Tutor(es)", to: "/health/clients", roles: "clinical", activeMatch: withAlias("/health/clients", "/clients") },
+            { label: isVeterinaryPos(posType) ? "Clientes / Tutor(es)" : getClinicalClientLabel(posType), to: "/health/clients", roles: "clinical", activeMatch: withAlias("/health/clients", "/clients") },
             { label: getClinicalPatientLabel(posType), to: "/health/patients", roles: "clinical", activeMatch: withAlias("/health/patients", "/patients") }
           ]
         },

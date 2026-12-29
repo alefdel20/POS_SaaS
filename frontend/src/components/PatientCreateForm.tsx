@@ -2,7 +2,7 @@ import { FormEvent, useState } from "react";
 import { apiRequest } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import type { ClinicalPatientSummary } from "../types";
-import { showsPatientSpecies } from "../utils/pos";
+import { getSexLabel, showsPatientSpecies } from "../utils/pos";
 import { NameAutocomplete, NameAutocompleteValue } from "./NameAutocomplete";
 
 type PatientFormState = {
@@ -113,8 +113,8 @@ export function PatientCreateForm({ onCreated, onCancel }: PatientCreateFormProp
       <label>
         Sexo
         <select value={form.sex} onChange={(event) => setForm({ ...form, sex: event.target.value })}>
-          <option value="Macho">Macho</option>
-          <option value="Hembra">Hembra</option>
+          <option value="Macho">{getSexLabel("Macho", user?.pos_type)}</option>
+          <option value="Hembra">{getSexLabel("Hembra", user?.pos_type)}</option>
         </select>
       </label>
       <label>

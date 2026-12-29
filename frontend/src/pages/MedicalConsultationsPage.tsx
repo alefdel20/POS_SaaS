@@ -8,7 +8,7 @@ import { useAuth } from "../context/AuthContext";
 import type { ClinicalAppointment, ClinicalConsultation, ClinicalPatientDetail, MedicalPrescription, Product } from "../types";
 import { formatDate, shortDateTime } from "../utils/format";
 import { getConsultationModeFromPath } from "../utils/navigation";
-import { getPrescriptionClientLabel, getPrescriptionPatientLabel, isVeterinaryPos, showsPatientSpecies, usesHumanPatientsOnly } from "../utils/pos";
+import { getPrescriptionClientLabel, getPrescriptionPatientLabel, getSexLabel, isVeterinaryPos, showsPatientSpecies, usesHumanPatientsOnly } from "../utils/pos";
 import { getMexicoCityDateTimeLocalValue } from "../utils/timezone";
 
 type ConsultationFormState = {
@@ -75,10 +75,10 @@ type PrescriptionItemForm = {
   notes: string;
 };
 
-const PRESCRIPTION_ITEM_CATEGORY_LABELS: Record<PrescriptionItemForm["item_category"], string> = {
-  administered: "Usado por el veterinario",
-  dispensed: "Entregado / emitido"
-};
+function getItemCategoryLabel(category: PrescriptionItemForm["item_category"], isVet: boolean) {
+  if (category === "dispensed") return "Entregado / emitido";
+  return isVet ? "Usado por el veterinario" : "Aplicado en consulta";
+}
 
 type PrescriptionFormState = {
   status: "draft" | "issued" | "cancelled";
@@ -709,7 +709,7 @@ export function MedicalConsultationsPage() {
 
     return (
       <div className="form-span-2" key={category}>
-        <h4>{PRESCRIPTION_ITEM_CATEGORY_LABELS[category]}</h4>
+        <h4>{getItemCategoryLabel(category, isVet)}</h4>
         {rows.length ? (
           <div className="table-wrap">
             <table>
@@ -1312,18 +1312,20 @@ export function MedicalConsultationsPage() {
                     <label>
                       Sexo
                       <select value={newPatientSex} onChange={(event) => setNewPatientSex(event.target.value)}>
-                        <option value="Macho">Macho</option>
-                        <option value="Hembra">Hembra</option>
+                        <option value="Macho">{getSexLabel("Macho", user?.pos_type)}</option>
+                        <option value="Hembra">{getSexLabel("Hembra", user?.pos_type)}</option>
                       </select>
                     </label>
                     <label>
                       Peso (kg)
                       <input type="number" min="0" step="0.1" value={newPatientWeight} onChange={(event) => setNewPatientWeight(event.target.value)} />
                     </label>
-                    <label>
-                      Raza
-                      <input value={newPatientBreed} onChange={(event) => setNewPatientBreed(event.target.value)} />
-                    </label>
+                    {showSpecies ? (
+                      <label>
+                        Raza
+                        <input value={newPatientBreed} onChange={(event) => setNewPatientBreed(event.target.value)} />
+                      </label>
+                    ) : null}
                     <label>
                       Fecha de nacimiento
                       <input type="date" value={newPatientBirthDate} onChange={(event) => setNewPatientBirthDate(event.target.value)} />
@@ -1427,7 +1429,7 @@ export function MedicalConsultationsPage() {
                   <p><strong>Telefono:</strong> {detailPatient?.client_phone || "-"}</p>
                   <p><strong>Correo:</strong> {detailPatient?.client_email || "-"}</p>
                   {showSpecies ? <p><strong>Especie / raza:</strong> {detail.species || detailPatient?.species || "-"} / {detail.breed || detailPatient?.breed || "-"}</p> : null}
-                  <p><strong>Sexo:</strong> {detailPatient?.sex || "-"}</p>
+                  <p><strong>Sexo:</strong> {getSexLabel(detailPatient?.sex, user?.pos_type)}</p>
                   <p><strong>Nacimiento:</strong> {detailPatient?.birth_date || "-"}</p>
                   <p><strong>Fecha:</strong> {shortDateTime(detail.consultation_date)}</p>
                   <p><strong>Motivo:</strong> {detail.motivo_consulta}</p>
@@ -1506,7 +1508,7 @@ export function MedicalConsultationsPage() {
                       {prescription.items.map((item) => (
                         <tr key={item.id}>
                           <td>{item.medication_name_snapshot}</td>
-                          <td>{PRESCRIPTION_ITEM_CATEGORY_LABELS[item.item_category === "administered" ? "administered" : "dispensed"]}</td>
+                          <td>{getItemCategoryLabel(item.item_category === "administered" ? "administered" : "dispensed", isVet)}</td>
                           <td>{item.quantity ?? "-"}</td>
                           <td>{item.product_id === null ? "Medicamento libre" : item.deducts_stock === false ? "No descuenta" : "Se descuenta al vender"}</td>
                           <td>{item.dispensed_quantity ? `${item.dispensed_quantity} dispensada(s)` : "Sin dispensar"}</td>

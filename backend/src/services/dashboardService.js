@@ -271,10 +271,10 @@ async function getOperationalSummary({ actor, businessId, today, role, isClinica
       { label: "Ir a ventas", path: "/sales" },
       {
         label: "Ver reabastecimiento",
-        path: actor?.pos_type === "FarmaciaConsultorio"
-          ? "/health/products/medications/restock"
+        path: hasFoodAccessoriesSplit(actor?.pos_type)
+          ? "/health/products/accessories/restock"
           : isHealthcareVertical(actor?.pos_type)
-            ? "/health/products/accessories/restock"
+            ? "/health/products/restock"
             : "/retail/products/restock"
       }
     ];
@@ -423,10 +423,10 @@ async function getOperationalSummary({ actor, businessId, today, role, isClinica
     role: "admin",
     approvals: requestSummary,
     approval_path: isHealthcareVertical(actor?.pos_type) ? "/health/admin/approvals" : "/retail/admin/approvals",
-    restock_path: actor?.pos_type === "FarmaciaConsultorio"
-      ? "/health/products/medications/restock"
+    restock_path: hasFoodAccessoriesSplit(actor?.pos_type)
+      ? "/health/products/accessories/restock"
       : isHealthcareVertical(actor?.pos_type)
-        ? "/health/products/accessories/restock"
+        ? "/health/products/restock"
         : "/retail/products/restock",
     restock_shortcuts: hasFoodAccessoriesSplit(actor?.pos_type)
       ? [

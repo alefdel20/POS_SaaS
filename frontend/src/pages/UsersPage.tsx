@@ -5,6 +5,7 @@ import type { AuthResponse, Business, Role, User } from "../types";
 import { CLINICAL_POS_TYPES, USER_ROLES } from "../utils/domainEnums";
 import { getRoleLabel } from "../utils/uiLabels";
 import { canViewUsers, normalizeRole } from "../utils/roles";
+import { getPosTypeLabel } from "../utils/pos";
 
 const emptyUser = {
   username: "",
@@ -342,7 +343,7 @@ export function UsersPage() {
               <option value="">— Sin asignar (todas las sucursales) —</option>
               {branches.map((branch) => (
                 <option key={branch.id} value={branch.id}>
-                  {branch.name} ({branch.pos_type})
+                  {branch.name} ({getPosTypeLabel(branch.pos_type)})
                 </option>
               ))}
             </select>
@@ -419,7 +420,7 @@ export function UsersPage() {
                   </td>
                   <td>{user.business_name || "-"}</td>
                   <td>{user.branch_name || "—"}</td>
-                  <td>{user.pos_type || "Otro"}</td>
+                  <td>{getPosTypeLabel(user.pos_type)}</td>
                   <td>{user.is_active ? "Activo" : "Inactivo"}</td>
                   <td>{isProtectedSupportUser(user) ? "Protegido" : user.must_change_password ? "Cambio requerido" : "Normal"}</td>
                   <td>

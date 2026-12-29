@@ -90,7 +90,7 @@ type SidebarVisualSection = {
   items: SidebarVisualItem[];
 };
 
-// Estas tres categorias se agrupan visualmente bajo "Catalogo" (Veterinaria y Dentista),
+// Estas tres categorias se agrupan visualmente bajo "Catalogo" (solo Veterinaria),
 // pero siguen siendo nodos independientes en los datos de navegacion.
 const CATALOG_LABELS = ["Alimentos", "Accesorios", "Medicamentos e insumos"];
 const CLINICAL_GROUP_LABEL = "Atencion medica o clinica";
@@ -174,7 +174,7 @@ function buildVisualStructure(sections: SidebarMenuSection[]) {
         return;
       }
 
-      // Farmacias y clinica chica traen un solo grupo "Productos" en lugar de las tres categorias.
+      // Los giros de personas traen un solo grupo "Productos" en lugar de las tres categorias.
       if (item.label === "Productos" && item.children?.length) {
         items.push({ ...item, label: "Catalogo" });
         return;

@@ -6,7 +6,7 @@ import { PatientCreateForm } from "../components/PatientCreateForm";
 import { useAuth } from "../context/AuthContext";
 import type { ClinicalPatientDetail, ClinicalPatientSummary, MedicalPreventiveEvent, Product } from "../types";
 import { PREVENTIVE_EVENT_STATUSES, PREVENTIVE_EVENT_TYPES } from "../utils/domainEnums";
-import { getClinicalPatientLabel, showsPatientSpecies, usesHumanPatientsOnly } from "../utils/pos";
+import { getClinicalPatientLabel, getSexLabel, showsPatientSpecies, usesHumanPatientsOnly } from "../utils/pos";
 import { shortDate, shortDateTime } from "../utils/format";
 
 type PatientFormState = {
@@ -354,8 +354,8 @@ export function PatientsPage() {
           <label>
             Sexo
             <select value={form.sex} onChange={(event) => setForm({ ...form, sex: event.target.value })}>
-              <option value="Macho">Macho</option>
-              <option value="Hembra">Hembra</option>
+              <option value="Macho">{getSexLabel("Macho", user?.pos_type)}</option>
+              <option value="Hembra">{getSexLabel("Hembra", user?.pos_type)}</option>
             </select>
           </label>
           <label>
@@ -398,7 +398,7 @@ export function PatientsPage() {
               </p>
               <p><strong>Teléfono:</strong> {detail.phone || "-"}</p>
               <p><strong>Estado:</strong> {detail.is_active ? "Activo" : "Inactivo"}</p>
-              <p><strong>Sexo:</strong> {detail.sex || "-"}</p>
+              <p><strong>Sexo:</strong> {getSexLabel(detail.sex, user?.pos_type)}</p>
               <p><strong>Nacimiento:</strong> {shortDate(detail.birth_date || null)}</p>
               <p><strong>Peso:</strong> {detail.weight ?? "-"}</p>
               <p><strong>Alergias:</strong> {detail.allergies || "-"}</p>

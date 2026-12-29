@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { apiRequest } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { getPosTypeLabel } from "../utils/pos";
 
 type Branch = {
   id: number;
@@ -171,7 +172,7 @@ export function BranchesPage() {
                 onChange={(event) => setForm({ ...form, pos_type: event.target.value })}
               >
                 {POS_TYPE_OPTIONS.map((type) => (
-                  <option key={type} value={type}>{type}</option>
+                  <option key={type} value={type}>{getPosTypeLabel(type)}</option>
                 ))}
               </select>
             </label>
@@ -210,7 +211,7 @@ export function BranchesPage() {
               {branches.map((branch) => (
                 <tr key={branch.id}>
                   <td>{branch.name}</td>
-                  <td>{branch.pos_type}</td>
+                  <td>{getPosTypeLabel(branch.pos_type)}</td>
                   <td>{branch.is_active ? "Activa" : "Inactiva"}</td>
                   <td>
                     {branch.is_default ? (
@@ -272,7 +273,7 @@ export function BranchesPage() {
               <select value={editingBranch.pos_type}
                 onChange={(e) => setEditingBranch({ ...editingBranch, pos_type: e.target.value })}>
                 {POS_TYPE_OPTIONS.map((opt) => (
-                  <option key={opt} value={opt}>{opt}</option>
+                  <option key={opt} value={opt}>{getPosTypeLabel(opt)}</option>
                 ))}
               </select>
             </label>

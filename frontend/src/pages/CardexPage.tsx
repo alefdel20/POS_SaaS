@@ -5,6 +5,7 @@ import { PatientSearchPanel } from "../components/PatientSearchPanel";
 import { useAuth } from "../context/AuthContext";
 import type { CardexEntry, ClinicalPatientSummary } from "../types";
 import { shortDate } from "../utils/format";
+import { getClinicalEvolutionLabel, usesHumanPatientsOnly } from "../utils/pos";
 
 const EVENT_TYPE_OPTIONS: Array<{ value: CardexEntry["event_type"]; label: string; color: string }> = [
   { value: "consultation", label: "Consulta", color: "#3b82f6" },
@@ -39,7 +40,11 @@ const emptyForm = {
 };
 
 export function CardexPage() {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
+  const humanPatientsOnly = usesHumanPatientsOnly(user?.pos_type);
+  const moduleLabel = getClinicalEvolutionLabel(user?.pos_type);
+  // Desparasitacion solo se captura en veterinaria; un evento ya guardado se sigue mostrando.
+  const eventTypeOptions = humanPatientsOnly ? EVENT_TYPE_OPTIONS.filter((option) => option.value !== "deworming") : EVENT_TYPE_OPTIONS;
   const [searchParams, setSearchParams] = useSearchParams();
   const patientId = searchParams.get("patient_id") || "";
   const [selectedPatient, setSelectedPatient] = useState<ClinicalPatientSummary | null>(null);
@@ -61,7 +66,7 @@ export function CardexPage() {
       const response = await apiRequest<CardexEntry[]>(`/health/cardex?patient_id=${patientId}`, { token });
       setEntries(response);
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "No fue posible cargar el cardex");
+      setError(loadError instanceof Error ? loadError.message : `No fue posible cargar: ${moduleLabel.toLowerCase()}`);
     } finally {
       setLoading(false);
     }
@@ -117,8 +122,8 @@ export function CardexPage() {
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h2>Cardex</h2>
-            <p className="muted">Evolucion clinica completa del paciente: consultas, tratamientos, cirugias, hospitalizaciones, laboratorio, recetas, vacunacion y desparasitacion.</p>
+            <h2>{moduleLabel}</h2>
+            <p className="muted">Evolucion clinica completa del paciente: consultas, tratamientos, cirugias, hospitalizaciones, laboratorio, recetas{humanPatientsOnly ? " y vacunacion." : ", vacunacion y desparasitacion."}</p>
           </div>
           <div className="inline-actions">
             <button className="button ghost" disabled={!patientId} onClick={() => setShowForm((current) => !current)} type="button">
@@ -133,7 +138,7 @@ export function CardexPage() {
         ) : (
           <div className="empty-state-card">
             <strong>Selecciona un paciente desde la lista.</strong>
-            <span className="muted">Su cardex se abrira aqui mismo.</span>
+            <span className="muted">Su {moduleLabel.toLowerCase()} se abrira aqui mismo.</span>
           </div>
         )}
 
@@ -142,7 +147,7 @@ export function CardexPage() {
             <label>
               Tipo de evento
               <select value={form.event_type} onChange={(event) => setForm({ ...form, event_type: event.target.value as CardexEntry["event_type"] })}>
-                {EVENT_TYPE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                {eventTypeOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
               </select>
             </label>
             <label>
@@ -179,7 +184,7 @@ export function CardexPage() {
           </form>
         ) : null}
 
-        {loading ? <p className="muted">Cargando cardex...</p> : null}
+        {loading ? <p className="muted">Cargando {moduleLabel.toLowerCase()}...</p> : null}
 
         {!loading && patientId ? (
           <div className="timeline-list">
@@ -212,7 +217,7 @@ export function CardexPage() {
             {!entries.length ? (
               <div className="empty-state-card">
                 <strong>Sin eventos registrados.</strong>
-                <span className="muted">Usa "Agregar evento" para iniciar el cardex de este paciente.</span>
+                <span className="muted">Usa "Agregar evento" para iniciar {humanPatientsOnly ? "la evolucion clinica" : "el cardex"} de este paciente.</span>
               </div>
             ) : null}
           </div>

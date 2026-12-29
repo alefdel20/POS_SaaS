@@ -2930,7 +2930,8 @@ async function exportClinicalHistoryPdf(filters = {}, actor) {
   } else {
     document.text("Cliente / Responsable: Sin responsable asignado");
   }
-  if (patient.species || patient.breed) {
+  const isVet = actor?.pos_type === "Veterinaria";
+  if (isVet && (patient.species || patient.breed)) {
     document.text(`Especie / Raza: ${patient.species || "-"} / ${patient.breed || "-"}`);
   }
   if (patient.birth_date) {
@@ -2944,7 +2945,7 @@ async function exportClinicalHistoryPdf(filters = {}, actor) {
   }
   document.moveDown();
   if (patient.preventive_events?.length) {
-    document.fontSize(12).text("Carnet preventivo");
+    document.fontSize(12).text(isVet ? "Carnet preventivo" : "Vacunacion y preventivos");
     document.moveDown(0.5);
     patient.preventive_events.forEach((entry, index) => {
       document.fontSize(10).text(`${index + 1}. ${entry.event_type === "vaccination" ? "Vacuna" : "Desparasitacion"} - ${entry.product_name_snapshot || "-"}`);
@@ -2998,7 +2999,7 @@ function resolvePrescriptionAccentColor(accentPalette) {
 
 function drawPrescriptionPatientInfo(document, { patient, prescription, isVet }) {
   document.text(`${isVet ? "Mascota" : "Paciente"}: ${patient.name}`);
-  document.text(`${isVet ? "Tutor" : "Cliente / tutor"}: ${patient.client_name || "-"}`);
+  document.text(`${isVet ? "Tutor" : "Responsable"}: ${patient.client_name || "-"}`);
   document.text(`Fecha de emision: ${formatPrescriptionDateTime(prescription.created_at)}`);
   document.text(`Estado: ${prescription.status}`);
 }
@@ -3016,10 +3017,12 @@ function drawPrescriptionSignature(document, signatureImagePath) {
 
 // Migration 55 — shared by all 4 templates so "Medicamentos"/"Rp." always
 // shows the two categories as separate lists, never mixed.
-const PRESCRIPTION_ITEM_CATEGORY_LABELS = {
-  administered: "Usado por el veterinario",
-  dispensed: "Entregado / emitido"
-};
+function getPrescriptionItemCategoryLabels(isVet) {
+  return {
+    administered: isVet ? "Usado por el veterinario" : "Aplicado en consulta",
+    dispensed: "Entregado / emitido"
+  };
+}
 
 function splitPrescriptionItemsByCategory(items) {
   const administered = items.filter((item) => item.item_category === "administered");
@@ -3163,16 +3166,21 @@ function renderClassicPrescription(document, ctx) {
   }
 
   infoRow(isVet ? "Mascota:" : "Paciente:", patient.name || "-", "Peso:", patient.weight !== null && patient.weight !== undefined ? `${patient.weight} kg` : "-");
-  infoRow(isVet ? "Tutor:" : "Propietario:", patient.client_name || "-", "Temperatura:", temperature !== null && temperature !== undefined ? `${temperature} °C` : "-");
-  infoRow("Especie:", patient.species || "-", "Teléfono:", patient.client_phone || patient.phone || "-");
-  infoRow("Raza:", patient.breed || "-", null, null);
-  infoRow("Edad:", formatPatientAge(patient.birth_date), null, null);
+  infoRow(isVet ? "Tutor:" : "Responsable:", patient.client_name || "-", "Temperatura:", temperature !== null && temperature !== undefined ? `${temperature} °C` : "-");
+  const phone = patient.client_phone || patient.phone || "-";
+  if (isVet) {
+    infoRow("Especie:", patient.species || "-", "Teléfono:", phone);
+    infoRow("Raza:", patient.breed || "-", null, null);
+    infoRow("Edad:", formatPatientAge(patient.birth_date), null, null);
+  } else {
+    infoRow("Edad:", formatPatientAge(patient.birth_date), "Teléfono:", phone);
+  }
 
   document.text("Sexo:", leftLabelX, rowY);
   drawSexCheckbox(document, leftValueX, rowY - 1, patient.sex === "Macho");
   document.text("M", leftValueX + 12, rowY);
   drawSexCheckbox(document, leftValueX + 34, rowY - 1, patient.sex === "Hembra");
-  document.text("H", leftValueX + 46, rowY);
+  document.text(isVet ? "H" : "F", leftValueX + 46, rowY);
   rowY += 15;
 
   const infoBoxHeight = rowY - infoBoxY + 8;
@@ -3203,8 +3211,8 @@ function renderClassicPrescription(document, ctx) {
     cursorY = document.y;
   } else {
     [
-      { label: PRESCRIPTION_ITEM_CATEGORY_LABELS.administered, group: administered },
-      { label: PRESCRIPTION_ITEM_CATEGORY_LABELS.dispensed, group: dispensed }
+      { label: getPrescriptionItemCategoryLabels(isVet).administered, group: administered },
+      { label: getPrescriptionItemCategoryLabels(isVet).dispensed, group: dispensed }
     ].forEach(({ label, group }) => {
       if (group.length === 0) return;
       document.font("Helvetica-Bold").text(label, sectionContentX, cursorY, { width: sectionContentWidth });
@@ -3308,8 +3316,8 @@ function renderModernPrescription(document, ctx) {
     document.text("-");
   }
   [
-    { label: PRESCRIPTION_ITEM_CATEGORY_LABELS.administered, group: modernAdministered },
-    { label: PRESCRIPTION_ITEM_CATEGORY_LABELS.dispensed, group: modernDispensed }
+    { label: getPrescriptionItemCategoryLabels(isVet).administered, group: modernAdministered },
+    { label: getPrescriptionItemCategoryLabels(isVet).dispensed, group: modernDispensed }
   ].forEach(({ label, group }) => {
     if (group.length === 0) return;
     document.fillColor(accentColor).fontSize(11).text(label);
@@ -3347,7 +3355,7 @@ function renderCompactPrescription(document, ctx) {
   document.fontSize(9);
   document.text(`Negocio: ${business?.company_name || business?.fiscal_business_name || "-"}    Tel: ${business?.phone || "-"}    Correo: ${business?.email || "-"}`);
   document.text(`Medico: ${doctorName}${doctorLicense ? `    Cedula: ${doctorLicense}` : ""}`);
-  document.text(`${isVet ? "Mascota" : "Paciente"}: ${patient.name}    Tutor: ${patient.client_name || "-"}    Fecha: ${formatPrescriptionDateTime(prescription.created_at)}    Estado: ${prescription.status}`);
+  document.text(`${isVet ? "Mascota" : "Paciente"}: ${patient.name}    ${isVet ? "Tutor" : "Responsable"}: ${patient.client_name || "-"}    Fecha: ${formatPrescriptionDateTime(prescription.created_at)}    Estado: ${prescription.status}`);
   document.moveDown(0.5);
   document.text(`Historia clinica: ${prescription.historia_clinica || "-"}`);
   document.text(`Diagnostico: ${prescription.diagnosis || "-"}`);
@@ -3361,8 +3369,8 @@ function renderCompactPrescription(document, ctx) {
     document.fontSize(9).text("-");
   }
   [
-    { label: PRESCRIPTION_ITEM_CATEGORY_LABELS.administered, group: compactAdministered },
-    { label: PRESCRIPTION_ITEM_CATEGORY_LABELS.dispensed, group: compactDispensed }
+    { label: getPrescriptionItemCategoryLabels(isVet).administered, group: compactAdministered },
+    { label: getPrescriptionItemCategoryLabels(isVet).dispensed, group: compactDispensed }
   ].forEach(({ label, group }) => {
     if (group.length === 0) return;
     document.fontSize(9).text(label, { underline: true });
@@ -3428,8 +3436,8 @@ function renderCustomPrescription(document, ctx) {
     document.fontSize(10).text("-");
   }
   [
-    { label: PRESCRIPTION_ITEM_CATEGORY_LABELS.administered, group: customAdministered },
-    { label: PRESCRIPTION_ITEM_CATEGORY_LABELS.dispensed, group: customDispensed }
+    { label: getPrescriptionItemCategoryLabels(isVet).administered, group: customAdministered },
+    { label: getPrescriptionItemCategoryLabels(isVet).dispensed, group: customDispensed }
   ].forEach(({ label, group }) => {
     if (group.length === 0) return;
     document.fontSize(11).text(label);

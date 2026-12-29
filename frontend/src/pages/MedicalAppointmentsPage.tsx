@@ -7,7 +7,7 @@ import { useAuth } from "../context/AuthContext";
 import type { ClinicalAppointment, ClinicalConsultation, User } from "../types";
 import { shortDate } from "../utils/format";
 import { getAppointmentAreaFromPath } from "../utils/navigation";
-import { hidesAesthetics, isPharmacyClinicPos } from "../utils/pos";
+import { getSexLabel, hidesAesthetics, isPharmacyClinicPos, showsPatientSpecies } from "../utils/pos";
 import { canAccessClinical } from "../utils/roles";
 
 type AppointmentFormState = {
@@ -443,18 +443,20 @@ export function MedicalAppointmentsPage() {
               <label>
                 Sexo
                 <select value={newPatientSex} onChange={(event) => setNewPatientSex(event.target.value)}>
-                  <option value="Macho">Macho</option>
-                  <option value="Hembra">Hembra</option>
+                  <option value="Macho">{getSexLabel("Macho", user?.pos_type)}</option>
+                  <option value="Hembra">{getSexLabel("Hembra", user?.pos_type)}</option>
                 </select>
               </label>
               <label>
                 Peso (kg)
                 <input type="number" min="0" step="0.1" value={newPatientWeight} onChange={(event) => setNewPatientWeight(event.target.value)} />
               </label>
-              <label>
-                Raza
-                <input value={newPatientBreed} onChange={(event) => setNewPatientBreed(event.target.value)} />
-              </label>
+              {showsPatientSpecies(user?.pos_type) ? (
+                <label>
+                  Raza
+                  <input value={newPatientBreed} onChange={(event) => setNewPatientBreed(event.target.value)} />
+                </label>
+              ) : null}
               <label>
                 Fecha de nacimiento
                 <input type="date" value={newPatientBirthDate} onChange={(event) => setNewPatientBirthDate(event.target.value)} />

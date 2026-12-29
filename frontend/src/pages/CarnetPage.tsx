@@ -6,7 +6,7 @@ import { useAuth } from "../context/AuthContext";
 import type { ClinicalAppointment, ClinicalClientSummary, ClinicalHistoryResponse, ClinicalPatientSummary, CompanyProfile } from "../types";
 import { resolveUploadedAssetUrl } from "../utils/assets";
 import { shortDate, shortDateTime } from "../utils/format";
-import { showsPatientSpecies, usesHumanPatientsOnly } from "../utils/pos";
+import { getClinicalEvolutionLabel, getSexLabel, showsPatientSpecies, usesHumanPatientsOnly } from "../utils/pos";
 
 export function CarnetPage() {
   const { token, user } = useAuth();
@@ -186,7 +186,7 @@ export function CarnetPage() {
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h2>{humanPatientsOnly ? "Carnet clinico" : "Carnet veterinario"}</h2>
+            <h2>{humanPatientsOnly ? "Expediente clinico" : "Carnet veterinario"}</h2>
           </div>
           <div className="inline-actions">
             <button className="button" disabled={!patientId} onClick={handleDownloadPdf} type="button">Descargar PDF</button>
@@ -217,7 +217,7 @@ export function CarnetPage() {
                 {showFullRecord ? "Ocultar expediente completo" : "Ver expediente completo"}
               </button>
               <button className="button ghost" onClick={() => navigate(`/health/medical-history/cardex?patient_id=${selectedPatient.id}`)} type="button">
-                Ver cardex
+                Ver {getClinicalEvolutionLabel(user?.pos_type).toLowerCase()}
               </button>
             </div>
           </div>
@@ -258,7 +258,7 @@ export function CarnetPage() {
               <h3>Datos del paciente</h3>
               <p><strong>Nombre:</strong> {selectedPatient.name}</p>
               {showSpecies ? <p><strong>Especie / raza:</strong> {selectedPatient.species || "-"} / {selectedPatient.breed || "-"}</p> : null}
-              <p><strong>Sexo:</strong> {selectedPatient.sex || "-"}</p>
+              <p><strong>Sexo:</strong> {getSexLabel(selectedPatient.sex, user?.pos_type)}</p>
               <p><strong>Fecha de nacimiento:</strong> {shortDate(selectedPatient.birth_date || null)}</p>
               <p><strong>Peso:</strong> {selectedPatient.weight ?? "-"}</p>
               <p><strong>Alergias:</strong> {selectedPatient.allergies || "-"}</p>
@@ -287,14 +287,14 @@ export function CarnetPage() {
               )) : <p className="muted">Sin vacunaciones registradas.</p>}
             </div>
 
-            <div className="info-card compact-box">
+            {!humanPatientsOnly || dewormings.length ? <div className="info-card compact-box">
               <h3>Desparasitacion</h3>
               {dewormings.length ? dewormings.map((event) => (
                 <p key={`full-deworming-${event.id}`}>
                   {event.product_name_snapshot || "Desparasitante"} · Aplicada: {shortDate(event.date_administered || null)} · Proxima: {shortDate(event.next_due_date || null)}
                 </p>
               )) : <p className="muted">Sin desparasitaciones registradas.</p>}
-            </div>
+            </div> : null}
 
             <div className="info-card compact-box">
               <h3>Proxima cita</h3>
@@ -376,8 +376,8 @@ export function CarnetPage() {
           <div className="timeline-list">
             <div className="panel-header">
               <div>
-                <h3>Carnet preventivo</h3>
-                <p className="muted">Resumen de vacunacion, desparasitacion y proximas fechas del paciente.</p>
+                <h3>{humanPatientsOnly ? "Vacunacion y preventivos" : "Carnet preventivo"}</h3>
+                <p className="muted">Resumen de vacunacion{humanPatientsOnly ? "" : ", desparasitacion"} y proximas fechas del paciente.</p>
               </div>
             </div>
             {history.preventive_events.map((event) => (

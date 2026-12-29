@@ -3,6 +3,7 @@ import { apiRequest } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import type { ServiceCatalogItem } from "../types";
 import { currency } from "../utils/format";
+import { isVeterinaryPos } from "../utils/pos";
 
 const emptyForm = {
   name: "",
@@ -12,7 +13,8 @@ const emptyForm = {
 };
 
 export function ServicesPage() {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
+  const isVet = isVeterinaryPos(user?.pos_type);
   const [services, setServices] = useState<ServiceCatalogItem[]>([]);
   const [form, setForm] = useState(emptyForm);
   const [error, setError] = useState("");
@@ -72,16 +74,16 @@ export function ServicesPage() {
         <div className="panel-header">
           <div>
             <h2>Servicios</h2>
-            <p className="muted">Catálogo base de servicios no inventariables. Estética vive aquí, no como menú lateral.</p>
+            <p className="muted">Catálogo base de servicios no inventariables.{isVet ? " Estética vive aquí, no como menú lateral." : ""}</p>
           </div>
         </div>
         <div className="module-shell-grid">
           <div className="info-card">
             <h3>Servicios sugeridos</h3>
-            <p>Estética</p>
+            {isVet ? <p>Estética</p> : null}
             <p>Consulta general</p>
             <p>Vacunación</p>
-            <p>Desparasitación</p>
+            {isVet ? <p>Desparasitación</p> : null}
           </div>
           <form className="info-card grid-form" onSubmit={handleSubmit}>
             <h3>Nuevo servicio</h3>

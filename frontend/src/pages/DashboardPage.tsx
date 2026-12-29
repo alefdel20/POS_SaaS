@@ -48,7 +48,7 @@ export function DashboardPage() {
   // Mismos giros que dashboardService.getSummary (isClinicalVertical): solo ellos reciben citas.
   const isClinicalVertical = user?.pos_type === "Veterinaria" || user?.pos_type === "Dentista" || user?.pos_type === "FarmaciaConsultorio" || user?.pos_type === "ClinicaChica";
   const approvalPath = summary?.operations?.approval_path || (isHealthManagementPos ? "/health/admin/approvals" : "/retail/admin/approvals");
-  const restockPath = summary?.operations?.restock_path || (user?.pos_type === "FarmaciaConsultorio" || user?.pos_type === "Farmacia" ? "/health/products/medications/restock" : user?.pos_type === "Veterinaria" || user?.pos_type === "Dentista" || user?.pos_type === "ClinicaChica" ? "/health/products/accessories/restock" : "/retail/products/restock");
+  const restockPath = summary?.operations?.restock_path || (user?.pos_type === "Veterinaria" ? "/health/products/accessories/restock" : isHealthManagementPos ? "/health/products/restock" : "/retail/products/restock");
   const restockShortcuts = summary?.operations?.restock_shortcuts || [];
   const shouldShowFiscalBlock = Boolean(profile?.has_fiscal_profile || Number(summary?.stamps_available ?? profile?.stamps_available ?? 0) > 0);
 
