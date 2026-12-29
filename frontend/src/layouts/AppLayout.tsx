@@ -146,7 +146,7 @@ export function AppLayout() {
         </main>
       </div>
       {user ? <OnboardingTour autoStart={shouldAutoStart} ref={tourRef} /> : null}
-      <HotkeysOverlay visible={showOverlay} />
+      <HotkeysOverlay isRestaurant={user?.pos_type === "Restaurante"} visible={showOverlay} />
     </div>
   );
 }

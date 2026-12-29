@@ -619,6 +619,8 @@ async function createSale(payload, user, branchId = null) {
       : { rows: [] };
     const productsMap = new Map(productRows.map((product) => [product.id, product]));
     const warnings = [];
+    // Restaurante no controla existencias: la venta directa no avisa ni descuenta.
+    const tracksStock = controlsStock(user?.pos_type);
     const normalizedItems = [];
     let total = 0;
     let totalCost = 0;
@@ -630,7 +632,7 @@ async function createSale(payload, user, branchId = null) {
       if (!product.is_active || product.status !== "activo") throw new ApiError(409, "Producto inactivo, contactar proveedor");
       const unit = normalizeSaleUnit(product.unidad_de_venta);
       const quantity = validateSaleQuantity(item.quantity, unit);
-      if (Number(product.stock) < quantity) warnings.push(`Insufficient stock for ${product.name}. Current stock: ${product.stock}`);
+      if (tracksStock && Number(product.stock) < quantity) warnings.push(`Insufficient stock for ${product.name}. Current stock: ${product.stock}`);
 
       const nearExpiry = Boolean(product.expires_at) && new Date(product.expires_at) <= new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
       const activeDiscountPrice = computeDiscountedPrice(product);
@@ -922,7 +924,7 @@ async function createSale(payload, user, branchId = null) {
     }
 
     // Deduct stock in two batched UPDATEs (negative allowed, same as before).
-    if (regularStockDeductions.size > 0) {
+    if (tracksStock && regularStockDeductions.size > 0) {
       await client.query(
         `UPDATE products SET stock = stock - v.qty
          FROM unnest($1::int[], $2::numeric[]) AS v(id, qty)
@@ -930,7 +932,7 @@ async function createSale(payload, user, branchId = null) {
         [[...regularStockDeductions.keys()], [...regularStockDeductions.values()], businessId]
       );
     }
-    if (kitStockDeductions.size > 0) {
+    if (tracksStock && kitStockDeductions.size > 0) {
       await client.query(
         `UPDATE products SET stock = stock - v.qty
          FROM unnest($1::int[], $2::numeric[]) AS v(id, qty)

@@ -278,7 +278,7 @@ async function createReturn(saleId, body, actor) {
          SELECT $1, id, business_id, $4, $5, $6, COALESCE(cost_price, 0) FROM products WHERE id = $2 AND business_id = $3`,
         [returnRecord.id, ei.productId, businessId, ei.quantity, ei.unitPrice, ei.subtotal]
       );
-      if (status === "approved") {
+      if (status === "approved" && controlsStock(actor.pos_type)) {
         await client.query(
           `UPDATE products SET stock = stock - $1, updated_at = NOW()
            WHERE id = $2 AND business_id = $3`,
@@ -345,7 +345,7 @@ async function approveReturn(returnId, actor) {
       `SELECT * FROM exchange_items WHERE return_id = $1`,
       [returnId]
     );
-    for (const ei of exItems.rows) {
+    for (const ei of controlsStock(actor.pos_type) ? exItems.rows : []) {
       await client.query(
         `UPDATE products SET stock = stock - $1, updated_at = NOW()
          WHERE id = $2 AND business_id = $3`,

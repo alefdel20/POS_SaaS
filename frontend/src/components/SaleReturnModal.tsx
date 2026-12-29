@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import type { Product, SaleDetail } from "../types";
 import { currency, shortDate } from "../utils/format";
+import { controlsStock } from "../utils/pos";
 
 export interface ReturnItem {
   sale_item_id: number;
@@ -59,6 +61,8 @@ interface SaleReturnModalProps {
 }
 
 export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn, onClose, onSuccess }: SaleReturnModalProps) {
+  const { user } = useAuth();
+  const tracksStock = controlsStock(user?.pos_type);
   const [showReturnModal, setShowReturnModal] = useState(false);
   const [returnItems, setReturnItems] = useState<ReturnItem[]>([]);
   const [returnReason, setReturnReason] = useState("");
@@ -156,7 +160,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
         quantity_returned: 0,
         unit_price: Math.round(Number(item.unit_price) * discountFactor * 100000) / 100000,
         subtotal_returned: 0,
-        restock: true
+        restock: tracksStock
       }))
     );
     setError("");
@@ -373,7 +377,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
                     <th>Precio unitario</th>
                     <th>Cant. a devolver</th>
                     <th>Subtotal</th>
-                    <th>Regresar a stock</th>
+                    {tracksStock ? <th>Regresar a stock</th> : null}
                   </tr>
                 </thead>
                 <tbody>
@@ -396,13 +400,15 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
                           />
                         </td>
                         <td>{ri.quantity_returned > 0 ? currency(ri.subtotal_returned) : "-"}</td>
-                        <td>
-                          <input
-                            type="checkbox"
-                            checked={ri.restock}
-                            onChange={(e) => handleReturnRestockChange(item.id, e.target.checked)}
-                          />
-                        </td>
+                        {tracksStock ? (
+                          <td>
+                            <input
+                              type="checkbox"
+                              checked={ri.restock}
+                              onChange={(e) => handleReturnRestockChange(item.id, e.target.checked)}
+                            />
+                          </td>
+                        ) : null}
                       </tr>
                     );
                   })}
@@ -444,7 +450,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
                       <thead>
                         <tr>
                           <th>Producto</th>
-                          <th>Stock</th>
+                          {tracksStock ? <th>Stock</th> : null}
                           <th>Precio</th>
                           <th></th>
                         </tr>
@@ -453,7 +459,7 @@ export default function SaleReturnModal({ saleDetail, token, canAuthorizeReturn,
                         {exchangeResults.map((p) => (
                           <tr key={p.id}>
                             <td>{p.name}</td>
-                            <td>{p.stock} {p.unidad_de_venta || ""}</td>
+                            {tracksStock ? <td>{p.stock} {p.unidad_de_venta || ""}</td> : null}
                             <td>{currency(Number(p.effective_price ?? p.price))}</td>
                             <td>
                               <button

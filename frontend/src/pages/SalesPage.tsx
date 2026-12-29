@@ -12,7 +12,7 @@ import SaleReturnModal from "../components/SaleReturnModal";
 import { RegisteredSaleNotice, SaleConflictNotice } from "../components/SaleRetryNotices";
 import { createSaleKey, getSaleConflict, getSaleErrorMessage, type RegisteredSale } from "../utils/saleRetry";
 import { resolveProductImageUrl } from "../utils/assets";
-import { canUseCreditCollections, canUseExpiryDate, getDefaultUnitForPosType } from "../utils/pos";
+import { canUseCreditCollections, canUseExpiryDate, controlsStock, getDefaultUnitForPosType } from "../utils/pos";
 import { getCatalogScopeFromPath, getCatalogScopeLabel, getCatalogTypeFromScope } from "../utils/navigation";
 import { useCfdiAddon } from "../hooks/useCfdiAddon";
 import { SALE_UNITS, isIntegerUnit, getSubUnitsForBaseUnit, type SaleUnit } from "../constants/saleUnits";
@@ -1461,7 +1461,7 @@ export function SalesPage() {
               <button
                 key={product.id}
                 className={`catalog-card ${scannerSelectionId === product.id ? "table-row-active" : ""}`}
-                disabled={Number(product.stock) <= 0 || product.status === "inactivo" || !product.is_active}
+                disabled={(controlsStock(user?.pos_type) && Number(product.stock) <= 0) || product.status === "inactivo" || !product.is_active}
                 onClick={() => addToCart(product)}
                 type="button"
               >

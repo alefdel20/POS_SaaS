@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
+import { getDefaultRouteForUser, resolveBusinessVertical } from "../utils/navigation";
 
 function isInputFocused() {
   const el = document.activeElement;
@@ -25,6 +27,11 @@ function closeTopmostModal(): boolean {
 
 export function useHotkeys() {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  // Restaurante cobra en Mapa de Mesas (Cocina va a su pantalla), no en la venta directa.
+  const salesRoute = resolveBusinessVertical(user?.pos_type) === "restaurant"
+    ? getDefaultRouteForUser(user?.role, user?.pos_type)
+    : "/sales";
   const [showOverlay, setShowOverlay] = useState(false);
 
   const handleKeyDown = useCallback(
@@ -52,7 +59,7 @@ export function useHotkeys() {
       switch (event.key) {
         case "F1":
           event.preventDefault();
-          navigate("/sales");
+          navigate(salesRoute);
           break;
         case "F2":
           event.preventDefault();
@@ -92,7 +99,7 @@ export function useHotkeys() {
           break;
       }
     },
-    [navigate]
+    [navigate, salesRoute]
   );
 
   const handleKeyUp = useCallback((event: KeyboardEvent) => {

@@ -449,7 +449,9 @@ export function getSidebarSectionsForVertical(posType?: string | null, role?: st
       title: "Operación",
       items: [
         { label: "Productos", to: "/products", roles: "gerente", activeMatch: ["/products"] },
-        { label: "Historial", to: "/sales-history", roles: "gerente", activeMatch: ["/sales-history"] }
+        { label: "Historial", to: "/sales-history", roles: "gerente", activeMatch: ["/sales-history"] },
+        { label: "Devoluciones", to: "/restaurant/returns", roles: "restaurantStaff", activeMatch: ["/restaurant/returns"] },
+        { label: "Corte Diario", to: "/daily-cut", roles: "dailyCut", activeMatch: ["/daily-cut"] }
       ]
     },
     {

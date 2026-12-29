@@ -5,6 +5,7 @@ import type { HistoryMovement, Sale, SaleDetail } from "../types";
 import { currency, shortDate, shortDateTime } from "../utils/format";
 import { getPaymentMethodLabel, getSaleTypeLabel } from "../utils/uiLabels";
 import { getMexicoCityDateInputValue } from "../utils/timezone";
+import { controlsStock } from "../utils/pos";
 import { hasAnyRole, isManagementRole, ROLE_ADMIN, ROLE_MANAGER, ROLE_SUPERUSER } from "../utils/roles";
 import SaleReturnModal from "../components/SaleReturnModal";
 
@@ -477,7 +478,7 @@ export function SalesHistoryPage() {
             <div className="panel-header">
               <div>
                 <h3>Anular venta #{cancelTarget.id}</h3>
-                <p className="muted">Esta accion revertira stock y marcara la venta como cancelada.</p>
+                <p className="muted">{controlsStock(user?.pos_type) ? "Esta accion revertira stock y marcara la venta como cancelada." : "Esta acción marcará la venta como cancelada."}</p>
               </div>
               <button className="button ghost" onClick={() => { setCancelTarget(null); setCancelReason(""); }} type="button">Cerrar</button>
             </div>

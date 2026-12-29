@@ -1,4 +1,5 @@
 interface HotkeysOverlayProps {
+  isRestaurant: boolean;
   visible: boolean;
 }
 
@@ -15,7 +16,7 @@ const HOTKEYS = [
   { key: "Alt", label: "Mostrar atajos" }
 ];
 
-export function HotkeysOverlay({ visible }: HotkeysOverlayProps) {
+export function HotkeysOverlay({ isRestaurant, visible }: HotkeysOverlayProps) {
   if (!visible) return null;
 
   return (
@@ -26,7 +27,7 @@ export function HotkeysOverlay({ visible }: HotkeysOverlayProps) {
           {HOTKEYS.map((item) => (
             <div className="hotkey-row" key={item.key}>
               <kbd>{item.key}</kbd>
-              <span>{item.label}</span>
+              <span>{isRestaurant && item.key === "F1" ? "Mapa de Mesas" : item.label}</span>
             </div>
           ))}
         </div>

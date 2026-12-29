@@ -39,6 +39,7 @@ import { InvoicesPage } from "../pages/InvoicesPage";
 import { RestaurantAdminPage } from "../pages/RestaurantAdminPage";
 import { RestaurantMapPage } from "../pages/RestaurantMapPage";
 import { RestaurantOrderPage } from "../pages/RestaurantOrderPage";
+import { RestaurantReturnsPage } from "../pages/RestaurantReturnsPage";
 import { KdsPage } from "../pages/KdsPage";
 import { ForgotPasswordPage } from "../pages/ForgotPasswordPage";
 import { ResetPasswordPage } from "../pages/ResetPasswordPage";
@@ -211,6 +212,9 @@ export function AppRouter() {
               <Route path="/restaurant/map" element={<RestaurantMapPage />} />
               <Route path="/restaurant/orders/:orderId" element={<RestaurantOrderPage />} />
               <Route path="/restaurant/kds" element={<KdsPage />} />
+            </Route>
+            <Route element={<ProtectedRoute roles={[...ROUTE_ROLES.restaurantStaff]} posTypes={["Restaurante"]} />}>
+              <Route path="/restaurant/returns" element={<RestaurantReturnsPage />} />
             </Route>
             <Route element={<ProtectedRoute roles={["superusuario", "superadmin", "admin"]} posTypes={["Restaurante"]} />}>
               <Route path="/restaurant/admin" element={<RestaurantAdminPage />} />
