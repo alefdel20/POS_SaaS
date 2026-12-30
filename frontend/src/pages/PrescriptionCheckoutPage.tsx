@@ -232,6 +232,7 @@ export function PrescriptionCheckoutPage() {
         token,
         body: JSON.stringify({
           idempotency_key: saleKeyRef.current,
+          consultation_id: consultationId,
           prescription_id: (prescription?.status !== "cancelled" && prescriptionId) || undefined,
           payment_method: paymentMethod,
           cash_received: paymentMethod === "cash" ? cashReceivedAmount : undefined,

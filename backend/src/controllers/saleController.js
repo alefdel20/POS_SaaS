@@ -36,6 +36,8 @@ const createValidation = [
   body("requires_administrative_invoice").optional().isBoolean(),
   body("invoice_data").optional().isObject(),
   body("prescription_id").optional({ values: "falsy" }).isInt(),
+  body("checkout_request_id").optional({ values: "falsy" }).isInt({ min: 1 }),
+  body("consultation_id").optional({ values: "falsy" }).isInt({ min: 1 }),
   body("items").isArray({ min: 1 }),
   body("items.*.product_id").optional({ values: "falsy" }).isInt({ min: 1 }),
   body("items.*.kit_id").optional({ values: "falsy" }).isInt({ min: 1 }),

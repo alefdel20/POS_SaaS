@@ -216,6 +216,127 @@ async function getPendingPrescriptionCheckoutSummary(businessId) {
   };
 }
 
+// El candado sobre la consulta pone en fila a quien la envia a caja y a quien la cobra: el segundo ya ve lo que hizo el primero.
+async function assertConsultationNotCharged({ client, businessId, consultationId, chargesConsultation, allowPending = false }) {
+  const { rows: consultations } = await client.query(
+    "SELECT id FROM consultations WHERE id = $1 AND business_id = $2 FOR UPDATE",
+    [consultationId, businessId]
+  );
+  if (!consultations[0]) throw new ApiError(404, "Consultation not found");
+
+  // Una deuda condonada tambien deja la venta en 'cancelled', pero la consulta si se cobro.
+  // to_jsonb: is_write_off viene de la migracion 32 y no de init.js; si falta, no debe frenar los cobros.
+  const { rows } = await client.query(
+    `SELECT r.id, r.status, r.sale_id
+     FROM prescription_checkout_requests r
+     LEFT JOIN sales s ON s.id = r.sale_id AND s.business_id = r.business_id
+     WHERE r.consultation_id = $1 AND r.business_id = $2
+       AND (r.status = 'pending'
+         OR (r.status = 'completed'
+           AND (COALESCE(s.status, 'completed') <> 'cancelled' OR COALESCE((to_jsonb(s)->>'is_write_off')::boolean, FALSE))
+           AND EXISTS (
+             SELECT 1 FROM sale_items si
+             INNER JOIN products p ON p.id = si.product_id AND p.business_id = si.business_id
+             WHERE si.sale_id = r.sale_id AND si.business_id = r.business_id AND UPPER(p.sku) = 'SERV-CONSULTA')))
+     ORDER BY r.id`,
+    [consultationId, businessId]
+  );
+  const charged = rows.find((row) => row.status === "completed");
+  if (chargesConsultation && charged) {
+    throw new ApiError(409, `Esta consulta ya se cobró en la venta #${charged.sale_id}`);
+  }
+  if (!allowPending && rows.some((row) => row.status === "pending")) {
+    throw new ApiError(409, "Esta consulta ya está en caja, pendiente de cobro. Cóbrala desde ahí o cancela esa solicitud.");
+  }
+}
+
+// Se llama dentro de la transaccion de la venta, antes de guardarla.
+async function lockCheckoutForSale({ client, businessId, requestId, consultationId, chargesConsultation }) {
+  if (!requestId) {
+    await assertConsultationNotCharged({ client, businessId, consultationId, chargesConsultation });
+    return null;
+  }
+  const { rows: found } = await client.query(
+    "SELECT consultation_id FROM prescription_checkout_requests WHERE id = $1 AND business_id = $2",
+    [requestId, businessId]
+  );
+  if (!found[0]) throw new ApiError(404, "Request not found");
+  await assertConsultationNotCharged({ client, businessId, consultationId: found[0].consultation_id, chargesConsultation, allowPending: true });
+  const { rows } = await client.query(
+    "SELECT * FROM prescription_checkout_requests WHERE id = $1 AND business_id = $2 FOR UPDATE",
+    [requestId, businessId]
+  );
+  if (rows[0].status !== "pending") {
+    throw new ApiError(409, rows[0].status === "completed"
+      ? `Esta solicitud ya se cobró en la venta #${rows[0].sale_id}`
+      : "Esta solicitud de cobro fue cancelada");
+  }
+  return rows[0];
+}
+
+// Misma transaccion que la venta: quedan las dos o ninguna. Sin solicitud previa (cobro directo desde la
+// consulta) se guarda una ya completada, para que esa consulta no se vuelva a cobrar.
+async function completeCheckoutForSale({ client, businessId, request, consultationId, prescriptionId, consultationAmount, saleId, actor }) {
+  const { rows } = request
+    ? await client.query(
+        `UPDATE prescription_checkout_requests
+         SET status = 'completed', sale_id = $1, completed_by_user_id = $2, completed_at = NOW(), updated_at = NOW()
+         WHERE id = $3 AND business_id = $4
+         RETURNING *`,
+        [saleId, actor.id, request.id, businessId]
+      )
+    : await client.query(
+        `INSERT INTO prescription_checkout_requests
+           (business_id, consultation_id, prescription_id, requested_by_user_id, charge_consultation, consultation_amount,
+            status, sale_id, completed_by_user_id, completed_at, created_at)
+         VALUES ($1, $2, $3, $4, TRUE, $5, 'completed', $6, $4, NOW(), NOW())
+         RETURNING *`,
+        [businessId, consultationId, prescriptionId, actor.id, consultationAmount, saleId]
+      );
+  await saveAuditLog({
+    business_id: businessId,
+    usuario_id: actor.id,
+    modulo: "prescription_checkout_requests",
+    accion: "complete_prescription_checkout_request",
+    entidad_tipo: "prescription_checkout_request",
+    entidad_id: rows[0].id,
+    detalle_anterior: request ? { request: buildRequestSnapshot(request) } : {},
+    detalle_nuevo: { request: buildRequestSnapshot(rows[0]) },
+    metadata: { sale_id: saleId, completed_by_user_id: Number(actor.id), direct: !request }
+  }, { client });
+}
+
+// Venta cancelada: la solicitud vuelve a la cola de caja. La de un cobro directo (creada y completada en el
+// mismo instante) nunca estuvo en la cola, asi que solo se cancela y la consulta queda libre.
+async function reopenCheckoutForCancelledSale({ client, businessId, saleId, reason, actor }) {
+  const { rows } = await client.query(
+    `UPDATE prescription_checkout_requests
+     SET status = CASE WHEN created_at = completed_at THEN 'cancelled' ELSE 'pending' END,
+         cancelled_reason = CASE WHEN created_at = completed_at THEN $3 ELSE cancelled_reason END,
+         sale_id = CASE WHEN created_at = completed_at THEN sale_id END,
+         completed_by_user_id = CASE WHEN created_at = completed_at THEN completed_by_user_id END,
+         completed_at = CASE WHEN created_at = completed_at THEN completed_at END,
+         updated_at = NOW()
+     WHERE sale_id = $1 AND business_id = $2 AND status = 'completed'
+     RETURNING *`,
+    [saleId, businessId, reason]
+  );
+  for (const row of rows) {
+    await saveAuditLog({
+      business_id: businessId,
+      usuario_id: actor.id,
+      modulo: "prescription_checkout_requests",
+      accion: "reopen_prescription_checkout_request",
+      entidad_tipo: "prescription_checkout_request",
+      entidad_id: row.id,
+      detalle_anterior: { status: "completed", sale_id: Number(saleId) },
+      detalle_nuevo: { request: buildRequestSnapshot(row) },
+      motivo: reason,
+      metadata: { cancelled_sale_id: Number(saleId) }
+    }, { client });
+  }
+}
+
 async function createPrescriptionCheckoutRequest(payload, actor) {
   const businessId = requireActorBusinessId(actor);
   const role = normalizeRole(actor?.role);
@@ -263,6 +384,7 @@ async function createPrescriptionCheckoutRequest(payload, actor) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await assertConsultationNotCharged({ client, businessId, consultationId, chargesConsultation: chargeConsultation });
     const { rows } = await client.query(
       `INSERT INTO prescription_checkout_requests (
         business_id,
@@ -347,6 +469,11 @@ async function completePrescriptionCheckoutRequest(id, payload, actor) {
     const currentRequest = requestRows[0];
     if (!currentRequest) {
       throw new ApiError(404, "Request not found");
+    }
+    // La venta ya completa la solicitud; una pestana con la version anterior todavia hace esta llamada.
+    if (currentRequest.status === "completed" && Number(currentRequest.sale_id) === saleId) {
+      await client.query("COMMIT");
+      return mapRequestRow({ ...currentRequest, completed_by_name: null });
     }
     if (currentRequest.status !== "pending") {
       throw new ApiError(409, "La solicitud ya fue procesada");
@@ -480,5 +607,8 @@ module.exports = {
   getPendingPrescriptionCheckoutSummary,
   createPrescriptionCheckoutRequest,
   completePrescriptionCheckoutRequest,
-  cancelPrescriptionCheckoutRequest
+  cancelPrescriptionCheckoutRequest,
+  lockCheckoutForSale,
+  completeCheckoutForSale,
+  reopenCheckoutForCancelledSale
 };

@@ -13,6 +13,7 @@ const { canUseCreditCollections, controlsStock, usesHumanPatientsOnly } = requir
 const { PENDING_QUANTITY_SQL } = require("../utils/prescriptionPending");
 const { findOrCreateClient } = require("./clientService");
 const { calculateKitPrice } = require("./kitService");
+const { lockCheckoutForSale, completeCheckoutForSale, reopenCheckoutForCancelledSale } = require("./prescriptionCheckoutRequestService");
 // Fase 5, Parte B: dispensacion. syncPrescriptionToHealthcareOnUpdate is
 // reused here (not a new function) purely as an auto-heal — see
 // recordHealthcareDispensingLog below — for the rare case a prescription's
@@ -575,7 +576,10 @@ function buildSaleFingerprint(payload) {
     payload.cart_discount_type ? Number(payload.cart_discount_value || 0) : 0,
     Number(payload.prescription_id) || null,
     Boolean(payload.requires_administrative_invoice),
-    payload.invoice_data || null
+    payload.invoice_data || null,
+    ...(payload.checkout_request_id || payload.consultation_id
+      ? [Number(payload.checkout_request_id) || null, Number(payload.consultation_id) || null]
+      : [])
   ])).digest("hex");
 }
 
@@ -611,6 +615,9 @@ async function createSale(payload, user, branchId = null) {
 
   const businessId = requireActorBusinessId(user);
   const prescriptionId = payload.prescription_id ? Number(payload.prescription_id) : null;
+  // Cobro de una consulta: desde la cola de caja (solicitud) o directo desde la consulta.
+  const checkoutRequestId = Number(payload.checkout_request_id) || null;
+  const consultationId = checkoutRequestId ? null : Number(payload.consultation_id) || null;
   // Minusculas: el UUID se compara igual en Postgres, pero hashtext distingue mayusculas.
   const idempotencyKey = payload.idempotency_key ? String(payload.idempotency_key).toLowerCase() : null;
   const fingerprint = idempotencyKey ? buildSaleFingerprint(payload) : null;
@@ -694,6 +701,7 @@ async function createSale(payload, user, branchId = null) {
     const normalizedItems = [];
     let total = 0;
     let totalCost = 0;
+    let consultationAmount = null;
 
     // --- Regular product items (unchanged flow) ---
     for (const item of regularItems) {
@@ -716,6 +724,7 @@ async function createSale(payload, user, branchId = null) {
       const unitPrice = normalizeMoneyValue(isVariablePriceService ? (item.unit_price ?? effectivePrice) : effectivePrice, "Unit price");
       const unitCost = normalizeMoneyValue(product.cost_price || 0, "Unit cost");
       const subtotal = multiplyMoney(unitPrice, quantity);
+      if (isVariablePriceService) consultationAmount = (consultationAmount || 0) + subtotal;
       total = roundToScale(total + subtotal, 5);
       totalCost = roundToScale(totalCost + multiplyMoney(unitCost, quantity), 5);
 
@@ -772,6 +781,10 @@ async function createSale(payload, user, branchId = null) {
       normalizedItems.push({ productId: null, kitId, quantity, unitPrice, unitCost, subtotal, unidadDeVenta: "pieza", productName: kitNameRows[0].name, prescriptionItemId: null, displayUnit, displayQuantity });
     }
 
+    const chargesConsultation = consultationAmount !== null;
+    const checkoutRequest = checkoutRequestId || consultationId
+      ? await lockCheckoutForSale({ client, businessId, requestId: checkoutRequestId, consultationId, chargesConsultation })
+      : null;
     await assertPrescriptionSaleAllowed({ prescriptionId, lines: normalizedItems, businessId, client });
 
     const cartDiscountType = payload.cart_discount_type || null;
@@ -1053,6 +1066,10 @@ async function createSale(payload, user, branchId = null) {
       );
     }
 
+    if (checkoutRequest || (consultationId && chargesConsultation)) {
+      await completeCheckoutForSale({ client, businessId, request: checkoutRequest, consultationId, prescriptionId, consultationAmount, saleId: sale.id, actor: user });
+    }
+
     await emitActorAutomationEvent(user, "sale_created", {
       sale_id: sale.id,
       payment_method: sale.payment_method,
@@ -1221,6 +1238,7 @@ async function cancelSale(saleId, reason, actor) {
     if (!updatedSale) {
       throw new ApiError(409, "Sale could not be cancelled");
     }
+    await reopenCheckoutForCancelledSale({ client, businessId, saleId, reason: trimmedReason, actor });
 
     await saveAuditLog({
       business_id: businessId,

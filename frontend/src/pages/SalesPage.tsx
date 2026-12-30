@@ -479,6 +479,17 @@ export function SalesPage() {
     }
   }
 
+  // Suelta la receta o solicitud de origen: sin esto la siguiente venta la marcaria como cobrada.
+  function clearSaleSource() {
+    setPrescriptionSeedId(null);
+    setCheckoutRequestId(null);
+    setSearchParams((current) => {
+      current.delete("prescription_id");
+      current.delete("checkout_request_id");
+      return current;
+    }, { replace: true });
+  }
+
   function resetSaleForm() {
     setCart([]);
     setCartQuantityDrafts({});
@@ -831,6 +842,14 @@ export function SalesPage() {
   async function loadCheckoutRequestIntoCart(checkoutRequestId: number) {
     if (!token) return;
     const request = await apiRequest<PrescriptionCheckoutRequest>(`/prescription-checkout-requests/${checkoutRequestId}`, { token });
+
+    if (request.status !== "pending") {
+      clearSaleSource();
+      setWarnings([request.sale_id
+        ? `Esta solicitud ya se cobró en la venta #${request.sale_id}.`
+        : "Esta solicitud de cobro fue cancelada."]);
+      return;
+    }
 
     if (request.prescription_id) {
       await loadPrescriptionIntoCart(request.prescription_id);
@@ -1187,6 +1206,7 @@ export function SalesPage() {
         body: JSON.stringify({
           idempotency_key: saleKeyRef.current,
           prescription_id: prescriptionSeedId || undefined,
+          checkout_request_id: checkoutRequestId || undefined,
           payment_method: paymentMethod,
           cash_received: paymentMethod === "cash" ? cashReceivedAmount : undefined,
           sale_type: saleType,
@@ -1243,22 +1263,6 @@ export function SalesPage() {
       setLastSaleItems(cart);
       setLastSale(response.sale);
 
-      // La venta ya se cobro en este punto — si esto falla, NO se revierte
-      // ni se muestra como error bloqueante, solo se agrega a warnings para
-      // que caja sepa que debe marcar la solicitud como completada a mano.
-      if (checkoutRequestId && response.sale?.id) {
-        try {
-          await apiRequest(`/prescription-checkout-requests/${checkoutRequestId}/complete`, {
-            method: "POST",
-            token,
-            body: JSON.stringify({ sale_id: response.sale.id })
-          });
-        } catch (completeError) {
-          const msg = completeError instanceof Error ? completeError.message : "Error desconocido";
-          setWarnings((prev) => [...prev, `La venta se registro correctamente, pero no fue posible marcar la solicitud de cobro como completada: ${msg}`]);
-        }
-      }
-
       // Timbrar CFDI si addon activo y la venta requiere factura
       if (cfdiAddonActive && saleType === "invoice" && response.sale?.id) {
         try {
@@ -1292,13 +1296,7 @@ export function SalesPage() {
       }
 
       resetSaleForm();
-      setPrescriptionSeedId(null);
-      setCheckoutRequestId(null);
-      setSearchParams((current) => {
-        current.delete("prescription_id");
-        current.delete("checkout_request_id");
-        return current;
-      }, { replace: true });
+      clearSaleSource();
       await loadProducts(search);
       await loadRecentSales();
       await loadProfile();
@@ -1550,7 +1548,7 @@ export function SalesPage() {
       <div className="panel">
         <div className="panel-header">
           <h2>Carrito</h2>
-          <button className="button ghost" onClick={resetSaleForm} type="button">Limpiar</button>
+          <button className="button ghost" onClick={() => { resetSaleForm(); clearSaleSource(); }} type="button">Limpiar</button>
         </div>
         {canApplyDiscount(user?.role) ? (
           <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.5rem" }}>
