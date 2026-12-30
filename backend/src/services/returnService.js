@@ -116,6 +116,8 @@ async function createReturn(saleId, body, actor) {
   }
 
   const client = await pool.connect();
+  let result;
+  let approved = false;
   try {
     await client.query("BEGIN");
 
@@ -287,15 +289,18 @@ async function createReturn(saleId, body, actor) {
       }
     }
 
+    result = await fetchReturnWithItems(client, returnRecord.id, businessId);
+    approved = status === "approved";
     await client.query("COMMIT");
-    if (status === "approved") await recomputeDailyCut(getMexicoCityDate(), actor);
-    return fetchReturnWithItems(client, returnRecord.id, businessId);
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
   } finally {
     client.release();
   }
+
+  if (approved) await recomputeDailyCut(getMexicoCityDate(), actor).catch((error) => console.error("[createReturn] recomputeDailyCut error:", error.message));
+  return result;
 }
 
 async function approveReturn(returnId, actor) {
@@ -306,6 +311,7 @@ async function approveReturn(returnId, actor) {
   }
 
   const client = await pool.connect();
+  let result;
   try {
     await client.query("BEGIN");
 
@@ -353,15 +359,17 @@ async function approveReturn(returnId, actor) {
       );
     }
 
+    result = await fetchReturnWithItems(client, returnId, businessId);
     await client.query("COMMIT");
-    await recomputeDailyCut(getMexicoCityDate(), actor);
-    return fetchReturnWithItems(client, returnId, businessId);
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
   } finally {
     client.release();
   }
+
+  await recomputeDailyCut(getMexicoCityDate(), actor).catch((error) => console.error("[approveReturn] recomputeDailyCut error:", error.message));
+  return result;
 }
 
 async function rejectReturn(returnId, actor) {

@@ -162,11 +162,11 @@ function normalizeQty(value) {
 }
 
 function hasMoreThanThreeDecimals(value) {
-  return Math.abs(Number(value) * 1000 - Math.round(Number(value) * 1000)) > 1e-9;
+  return Math.abs(Number(value) * 1000 - Math.round(Number(value) * 1000)) > 1e-3;
 }
 
 function hasMoreThanFiveDecimals(value) {
-  return Math.abs(Number(value) * 100000 - Math.round(Number(value) * 100000)) > 1e-9;
+  return Math.abs(Number(value) * 100000 - Math.round(Number(value) * 100000)) > 1e-3;
 }
 
 function mapRowValues(values, headerMap) {

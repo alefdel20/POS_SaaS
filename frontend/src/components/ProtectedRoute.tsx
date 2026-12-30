@@ -66,10 +66,10 @@ function ForcedPasswordChange() {
 }
 
 export function ProtectedRoute({ roles, posTypes }: { roles?: Role[]; posTypes?: string[] }) {
-  const { user, loading } = useAuth();
+  const { user, loading, offline } = useAuth();
 
   if (loading) {
-    return <div className="screen-center">Cargando...</div>;
+    return <div className="screen-center" role="status">{offline ? "Sin conexión con el servidor. Reintentando..." : "Cargando..."}</div>;
   }
 
   if (!user) {

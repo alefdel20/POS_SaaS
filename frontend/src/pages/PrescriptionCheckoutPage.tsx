@@ -5,6 +5,7 @@ import { RegisteredSaleNotice, SaleConflictNotice } from "../components/SaleRetr
 import { useAuth } from "../context/AuthContext";
 import type { ClinicalConsultation, MedicalPrescription, MedicalPrescriptionItem, Product, Sale, SaleReceipt } from "../types";
 import { currency } from "../utils/format";
+import { roundMoney, sumLines } from "../utils/money";
 import { getPaymentMethodLabel } from "../utils/uiLabels";
 import { canUseCreditCollections } from "../utils/pos";
 import { createSaleKey, getSaleConflict, getSaleErrorMessage, type RegisteredSale } from "../utils/saleRetry";
@@ -155,17 +156,16 @@ export function PrescriptionCheckoutPage() {
   }, [token, consultationId, prescriptionId]);
 
   const medicationsTotal = useMemo(
-    () => medicationItems.reduce((sum, { item, product }) => {
-      const quantity = item.pending_quantity ?? item.quantity ?? 1;
-      const unitPrice = product.effective_price ?? product.price;
-      return sum + quantity * unitPrice;
-    }, 0),
+    () => sumLines(medicationItems.map(({ item, product }) => ({
+      price: Number(product.effective_price ?? product.price),
+      quantity: Number(item.pending_quantity ?? item.quantity ?? 1)
+    }))),
     [medicationItems]
   );
 
   const consultationAmountNumber = Number(consultationAmount || 0);
   const hasValidConsultationAmount = !chargeConsultation || (consultationAmount.trim() !== "" && consultationAmountNumber > 0);
-  const total = medicationsTotal + (chargeConsultation ? consultationAmountNumber : 0);
+  const total = roundMoney(medicationsTotal + (chargeConsultation ? consultationAmountNumber : 0));
   const hasNothingToCharge = medicationItems.length === 0 && !chargeConsultation;
 
   const cashReceivedAmount = Number(cashReceived || 0);

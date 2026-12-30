@@ -7,6 +7,7 @@ interface AuthContextValue {
   token: string | null;
   user: User | null;
   loading: boolean;
+  offline: boolean;
   activeBranchId: number | null;
   setActiveBranchId: (id: number | null) => void;
   login: (identifier: string, password: string) => Promise<void>;
@@ -22,6 +23,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [token, setToken] = useState<string | null>(getStoredToken());
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [offline, setOffline] = useState(false);
   const [activeBranchId, setActiveBranchId] = useState<number | null>(null);
 
   useEffect(() => {
@@ -44,6 +46,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   useEffect(() => {
+    let cancelled = false;
+    let retryTimer: number | undefined;
+
     async function hydrate() {
       if (!token) {
         setLoading(false);
@@ -52,17 +57,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       try {
         const response = await apiRequest<{ user: User }>("/auth/me", { token });
+        if (cancelled) return;
         setUser(normalizeEffectiveUser(response.user));
-      } catch {
+      } catch (error) {
+        if (cancelled) return;
+        // Solo el servidor puede dar por terminada la sesion; sin red o con error 5xx se reintenta.
+        if (![401, 403].includes((error as { status?: number }).status ?? 0)) {
+          setOffline(true);
+          retryTimer = window.setTimeout(hydrate, 3000);
+          return;
+        }
         clearStoredToken();
         setToken(null);
         setUser(null);
-      } finally {
-        setLoading(false);
       }
+      setOffline(false);
+      setLoading(false);
     }
 
     hydrate();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(retryTimer);
+    };
   }, [token]);
 
   function normalizeSessionUser(response: AuthResponse) {
@@ -118,7 +135,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ token, user, loading, activeBranchId, setActiveBranchId, login, registerBusiness, logout, refreshUser, setSession: (response) => applySession(response.token, normalizeSessionUser(response)) }}>
+    <AuthContext.Provider value={{ token, user, loading, offline, activeBranchId, setActiveBranchId, login, registerBusiness, logout, refreshUser, setSession: (response) => applySession(response.token, normalizeSessionUser(response)) }}>
       {children}
     </AuthContext.Provider>
   );

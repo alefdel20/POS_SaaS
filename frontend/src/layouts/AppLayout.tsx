@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { apiRequest } from "../api/client";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Header } from "../components/Header";
 import { Sidebar } from "../components/Sidebar";
 import { HotkeysOverlay } from "../components/HotkeysOverlay";
@@ -131,7 +132,9 @@ export function AppLayout() {
       <div className="app-main">
         <Header isSidebarOpen={isSidebarVisible} menuToggleRef={menuToggleRef} onMenuToggle={toggleSidebar} showMenuToggle={!hasRailSidebar} />
         <main className="content">
-          <Outlet />
+          <ErrorBoundary resetKey={location.pathname}>
+            <Outlet />
+          </ErrorBoundary>
         </main>
       </div>
       <HotkeysOverlay isRestaurant={user?.pos_type === "Restaurante"} visible={showOverlay} />

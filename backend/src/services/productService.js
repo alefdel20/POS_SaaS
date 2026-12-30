@@ -260,14 +260,14 @@ function roundToThree(value) {
 }
 
 function hasMoreThanThreeDecimals(value) {
-  return Math.abs(Number(value) * 1000 - Math.round(Number(value) * 1000)) > 1e-9;
+  return Math.abs(Number(value) * 1000 - Math.round(Number(value) * 1000)) > 1e-3;
 }
 
 // Used by the import preview since commit 200e1ea but never defined here (it
 // only existed in supplierCatalogService.js), so any row with a valid price
 // threw a ReferenceError. Same implementation as that file.
 function hasMoreThanFiveDecimals(value) {
-  return Math.abs(Number(value) * 100000 - Math.round(Number(value) * 100000)) > 1e-9;
+  return Math.abs(Number(value) * 100000 - Math.round(Number(value) * 100000)) > 1e-3;
 }
 
 function validateQuantityByUnit(value, unit, fieldLabel) {
@@ -318,7 +318,7 @@ function normalizeMoneyValue(value, fieldLabel, options = {}) {
   if (numericValue < 0 || (!allowZero && numericValue === 0)) {
     throw new ApiError(400, `${fieldLabel} must be greater than ${allowZero ? "or equal to " : ""}zero`);
   }
-  if (Math.abs(numericValue * 100000 - Math.round(numericValue * 100000)) > 1e-9) {
+  if (Math.abs(numericValue * 100000 - Math.round(numericValue * 100000)) > 1e-3) {
     throw new ApiError(400, `${fieldLabel} cannot exceed 5 decimals`);
   }
   return roundToScale(numericValue, 5);

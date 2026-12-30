@@ -30,6 +30,8 @@ interface KdsTable {
 import { API_BASE_URL } from "../api/config";
 
 const API_URL = API_BASE_URL;
+// El servidor manda un ping cada 25 s: mas de 60 s en silencio es una conexion muerta.
+const SILENCE_LIMIT_MS = 60000;
 
 function groupByTable(items: KdsItem[]) {
   const map = new Map<number, { tableId: number; tableName: string; tableItems: KdsItem[] }>();
@@ -59,6 +61,7 @@ export function KdsPage() {
       case "items_sent": {
         const newItems = (event.items as KdsItem[]).map((i) => ({
           ...i,
+          order_id: event.orderId as number,
           table_name: event.tableName as string,
           table_id: event.tableId as number,
         }));
@@ -82,6 +85,7 @@ export function KdsPage() {
         }
         break;
       }
+      case "order_cancelled":
       case "order_closed": {
         const orderId = event.orderId as number;
         setItems((prev) => prev.filter((i) => i.order_id !== orderId));
@@ -94,18 +98,21 @@ export function KdsPage() {
     if (!token) return;
     const controller = new AbortController();
     abortRef.current = controller;
+    let retryTimer: number | undefined;
 
     async function connect() {
+      let silenceTimer: number | undefined;
       try {
         const response = await fetch(`${API_URL}/restaurant/sse`, {
           headers: { Authorization: `Bearer ${token}` },
           signal: controller.signal,
         });
 
-        if (!response.ok || !response.body) {
-          setError("No se pudo conectar con la cocina.");
+        if (response.status === 401 || response.status === 403) {
+          setError("Tu sesión terminó. Vuelve a iniciar sesión para recibir comandas.");
           return;
         }
+        if (!response.ok || !response.body) throw new Error(`SSE ${response.status}`);
 
         setConnected(true);
         setError("");
@@ -115,8 +122,10 @@ export function KdsPage() {
         let buffer = "";
 
         while (true) {
+          window.clearTimeout(silenceTimer);
+          silenceTimer = window.setTimeout(() => reader.cancel().catch(() => {}), SILENCE_LIMIT_MS);
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) throw new Error("SSE cerrado");
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";
@@ -129,17 +138,19 @@ export function KdsPage() {
           }
         }
       } catch (err: unknown) {
-        if ((err as Error).name !== "AbortError") {
-          setConnected(false);
-          setError("Conexión perdida. Reconectando...");
-          setTimeout(connect, 3000);
-        }
+        if (controller.signal.aborted) return;
+        setConnected(false);
+        setError("Conexión perdida. Reconectando...");
+        retryTimer = window.setTimeout(connect, 3000);
+      } finally {
+        window.clearTimeout(silenceTimer);
       }
     }
 
     connect();
     return () => {
       controller.abort();
+      window.clearTimeout(retryTimer);
       setConnected(false);
     };
   }, [token]);

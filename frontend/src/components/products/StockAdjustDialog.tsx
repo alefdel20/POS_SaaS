@@ -53,7 +53,7 @@ export function StockAdjustDialog({ product, token, onClose, onSaved, onForbidde
       quantityError = "La cantidad debe ser mayor que cero.";
     } else if (integerOnly && !Number.isInteger(parsedQuantity)) {
       quantityError = "Esta unidad solo acepta números enteros.";
-    } else if (Math.abs(parsedQuantity * 1000 - Math.round(parsedQuantity * 1000)) > 1e-9) {
+    } else if (Math.abs(parsedQuantity * 1000 - Math.round(parsedQuantity * 1000)) > 1e-3) {
       quantityError = "Máximo 3 decimales.";
     } else if (parsedQuantity > currentStock) {
       quantityError = `No puedes restar más de lo que hay (${formatQuantity(currentStock, unit)} ${unitLabel}).`;

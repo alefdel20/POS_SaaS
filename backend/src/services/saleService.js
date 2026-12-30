@@ -61,7 +61,8 @@ function normalizeMoneyValue(value, fieldLabel, options = {}) {
   if (!Number.isFinite(numericValue) || numericValue < 0) {
     throw new ApiError(400, `${fieldLabel} must be a valid positive number`);
   }
-  if (Math.abs(numericValue * 100000 - Math.round(numericValue * 100000)) > 1e-9) {
+  // 1e-3: 128.2 * 100000 deja residuo de punto flotante; un sexto decimal real deja al menos 0.1.
+  if (Math.abs(numericValue * 100000 - Math.round(numericValue * 100000)) > 1e-3) {
     throw new ApiError(400, `${fieldLabel} cannot exceed 5 decimals`);
   }
   return roundToScale(numericValue, 5);
@@ -162,7 +163,7 @@ function normalizeDisplayQuantity(rawDisplayUnit, rawDisplayQuantity) {
 const VARIABLE_PRICE_SERVICE_SKU = "SERV-CONSULTA";
 
 function hasMoreThanThreeDecimals(value) {
-  return Math.abs(Number(value) * 1000 - Math.round(Number(value) * 1000)) > 1e-9;
+  return Math.abs(Number(value) * 1000 - Math.round(Number(value) * 1000)) > 1e-3;
 }
 
 function formatQuantity(quantity, unit) {
@@ -614,12 +615,16 @@ async function createSale(payload, user, branchId = null) {
   const idempotencyKey = payload.idempotency_key ? String(payload.idempotency_key).toLowerCase() : null;
   const fingerprint = idempotencyKey ? buildSaleFingerprint(payload) : null;
   const client = await pool.connect();
+  // Tras el COMMIT se suelta la conexion: lo que sigue pide otras al pool y, con muchas cajas, se agotaba.
+  let released = false;
   try {
     await client.query("BEGIN");
     if (idempotencyKey) {
       const original = await findSaleByIdempotencyKey(client, businessId, idempotencyKey, fingerprint);
       if (original) {
         await client.query("COMMIT");
+        client.release();
+        released = true;
         // El primer intento pudo fallar despues de guardar la venta y antes de actualizar el corte.
         await recomputeDailyCut(original.sale_date, user).catch((error) => console.error("[createSale] recomputeDailyCut error:", error.message));
         return {
@@ -791,6 +796,7 @@ async function createSale(payload, user, branchId = null) {
     const initialPayment = payload.payment_method === "credit" ? roundMoney(initialPaymentRaw) : initialPaymentRaw;
     const cashReceived = payload.payment_method === "cash" ? normalizeMoneyValue(payload.cash_received, "Cash received") : null;
     if (payload.payment_method === "cash" && cashReceived < totalFinal) throw new ApiError(400, "Cash received must cover the sale total");
+    if (payload.payment_method === "credit" && initialPayment > totalFinal) throw new ApiError(400, "El anticipo no puede ser mayor al total de la venta");
     const balanceDue = payload.payment_method === "credit"
       ? normalizeBalanceDue(totalFinal - initialPayment)
       : 0;
@@ -1059,9 +1065,12 @@ async function createSale(payload, user, branchId = null) {
     }, { client });
 
     await client.query("COMMIT");
-    await recomputeDailyCut(sale.sale_date, user);
-    await ensureLowStockRemindersForProductIds(normalizedItems.map((item) => item.productId).filter(Boolean), user);
-    await ensureAutomaticReminders(user);
+    client.release();
+    released = true;
+    // La venta ya se guardo: un fallo aqui no debe contestar error, o el cajero cree que no se cobro.
+    await recomputeDailyCut(sale.sale_date, user).catch((error) => console.error("[createSale] recomputeDailyCut error:", error.message));
+    await ensureLowStockRemindersForProductIds(normalizedItems.map((item) => item.productId).filter(Boolean), user).catch((error) => console.error("[createSale] lowStockReminders error:", error.message));
+    await ensureAutomaticReminders(user).catch((error) => console.error("[createSale] automaticReminders error:", error.message));
 
     sale.requires_administrative_invoice = requiresAdministrativeInvoice;
     await saveAuditLog({
@@ -1105,10 +1114,10 @@ async function createSale(payload, user, branchId = null) {
     }
     return { sale, warnings, receipt: { bank_details: payload.payment_method === "transfer" ? transferSnapshot : null, balance_due: balanceDue, invoice_status: invoiceStatus, stamp_status: stampStatus } };
   } catch (error) {
-    await client.query("ROLLBACK");
+    if (!released) await client.query("ROLLBACK");
     throw error;
   } finally {
-    client.release();
+    if (!released) client.release();
   }
 }
 
@@ -1119,6 +1128,7 @@ async function cancelSale(saleId, reason, actor) {
 
   const today = getMexicoCityDate();
   const client = await pool.connect();
+  let updatedSale;
 
   try {
     await client.query("BEGIN");
@@ -1167,7 +1177,7 @@ async function cancelSale(saleId, reason, actor) {
     );
 
     // Restaurante no descuenta existencias al vender, asi que cancelar no las regresa.
-    const restoredItems = controlsStock(actor.pos_type) ? itemRows : [];
+    const restoredItems = controlsStock(actor.pos_type) ? itemRows.filter((item) => item.product_id) : [];
     for (const item of restoredItems) {
       await client.query(
         `UPDATE products
@@ -1175,6 +1185,24 @@ async function cancelSale(saleId, reason, actor) {
          WHERE id = $2 AND business_id = $3`,
         [item.quantity, item.product_id, businessId]
       );
+    }
+    if (controlsStock(actor.pos_type)) {
+      // shortcut: usa la receta actual del kit (la venta no la guarda), guardar los componentes por venta si se editan kits el mismo dia.
+      const { rows: restoredComponents } = await client.query(
+        `UPDATE products
+         SET stock = stock + k.quantity, updated_at = NOW()
+         FROM (
+           SELECT pki.product_id, SUM(pki.quantity * si.quantity) AS quantity
+           FROM sale_items si
+           INNER JOIN product_kit_items pki ON pki.kit_id = si.kit_id AND pki.business_id = si.business_id
+           WHERE si.sale_id = $1 AND si.business_id = $2
+           GROUP BY pki.product_id
+         ) k
+         WHERE products.id = k.product_id AND products.business_id = $2
+         RETURNING products.id AS product_id, k.quantity`,
+        [saleId, businessId]
+      );
+      restoredItems.push(...restoredComponents);
     }
 
     const { rows: updatedRows } = await client.query(
@@ -1189,7 +1217,7 @@ async function cancelSale(saleId, reason, actor) {
        RETURNING *`,
       [trimmedReason, actor.id, saleId, businessId]
     );
-    const updatedSale = updatedRows[0];
+    updatedSale = updatedRows[0];
     if (!updatedSale) {
       throw new ApiError(409, "Sale could not be cancelled");
     }
@@ -1208,14 +1236,15 @@ async function cancelSale(saleId, reason, actor) {
     }, { client });
 
     await client.query("COMMIT");
-    await recomputeDailyCut(updatedSale.sale_date, actor);
-    return mapSaleRow(updatedSale);
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
   } finally {
     client.release();
   }
+
+  await recomputeDailyCut(updatedSale.sale_date, actor).catch((error) => console.error("[cancelSale] recomputeDailyCut error:", error.message));
+  return mapSaleRow(updatedSale);
 }
 
 async function getRecentProductsByUser(userId, businessId, limit = 9) {

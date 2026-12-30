@@ -600,6 +600,58 @@ async function findPaymentByIdempotencyKey(client, businessId, key, fingerprint)
   return payment;
 }
 
+// Unica salida de una cuenta en $0 (vacia, todo cancelado o solo cortesias): el cobro exige monto mayor a cero.
+async function cancelOrder(businessId, orderId, actorId, role) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: orderRows } = await client.query(
+      `SELECT * FROM restaurant_orders
+       WHERE business_id = $1 AND id = $2 AND status IN ('open', 'bill_requested')
+       FOR UPDATE`,
+      [businessId, orderId]
+    );
+    const order = orderRows[0];
+    if (!order) throw new ApiError(404, "Orden no encontrada");
+    assertOrderOwnership(order, actorId, role);
+
+    const { rows: totals } = await client.query(
+      `SELECT (SELECT COALESCE(SUM(product_price * quantity), 0) FROM restaurant_order_items
+               WHERE business_id = $1 AND order_id = $2 AND status != 'cancelled') AS total,
+              (SELECT COUNT(*) FROM restaurant_payments
+               WHERE business_id = $1 AND order_id = $2) AS payments`,
+      [businessId, orderId]
+    );
+    if (Number(totals[0].total) > 0) throw new ApiError(400, "No se puede cancelar una orden con productos por cobrar");
+    if (Number(totals[0].payments) > 0) throw new ApiError(409, "La orden ya tiene pagos registrados y no se puede cancelar");
+
+    await client.query(
+      `UPDATE restaurant_order_items SET status = 'cancelled', updated_at = NOW()
+       WHERE business_id = $1 AND order_id = $2 AND status != 'cancelled'`,
+      [businessId, orderId]
+    );
+    // Se conserva la orden: borrarla repetia su folio en la siguiente.
+    await client.query(
+      `UPDATE restaurant_orders
+       SET status = 'cancelled', closed_at = NOW(), closed_by = $3, total_amount = 0, updated_at = NOW()
+       WHERE business_id = $1 AND id = $2`,
+      [businessId, orderId, actorId]
+    );
+    await client.query(
+      `UPDATE restaurant_tables SET status = 'available', updated_at = NOW()
+       WHERE business_id = $1 AND id = $2`,
+      [businessId, order.table_id]
+    );
+    await client.query("COMMIT");
+    return order.table_id;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function closeOrder(businessId, orderId, payments, actorId, role, actor, idempotencyKey = null) {
   const fingerprint = idempotencyKey ? buildPaymentFingerprint(orderId, payments) : null;
   const client = await pool.connect();
@@ -845,6 +897,7 @@ module.exports = {
   updateItemStatus,
   requestBill,
   closeOrder,
+  cancelOrder,
   buildPaymentFingerprint,
   findPaymentByIdempotencyKey,
   getKitchenDisplay,

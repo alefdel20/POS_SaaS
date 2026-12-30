@@ -383,6 +383,7 @@ async function createPayment(saleId, payload, actor) {
   ensureCreditCollectionsEnabled(actor);
   const businessId = requireActorBusinessId(actor);
   const client = await pool.connect();
+  let released = false;
 
   try {
     await client.query("BEGIN");
@@ -467,10 +468,13 @@ async function createPayment(saleId, payload, actor) {
     );
 
     await client.query("COMMIT");
-    await recomputeDailyCut(paymentDate, actor);
+    client.release();
+    released = true;
+    // El abono ya se guardo: contestar error aqui haria que lo cobren dos veces.
+    await recomputeDailyCut(paymentDate, actor).catch((error) => console.error("[createPayment] recomputeDailyCut error:", error.message));
     const saleDate = normalizeBusinessDate(sale.sale_date, sale.sale_date);
     if (saleDate && paymentDate !== saleDate) {
-      await recomputeDailyCut(saleDate, actor);
+      await recomputeDailyCut(saleDate, actor).catch((error) => console.error("[createPayment] recomputeDailyCut error:", error.message));
     }
 
     return {
@@ -484,10 +488,10 @@ async function createPayment(saleId, payload, actor) {
       }
     };
   } catch (error) {
-    await client.query("ROLLBACK");
+    if (!released) await client.query("ROLLBACK");
     throw error;
   } finally {
-    client.release();
+    if (!released) client.release();
   }
 }
 
@@ -577,15 +581,15 @@ async function settleGroup(saleIds, actor) {
     }
 
     await client.query("COMMIT");
-    await recomputeDailyCut(getMexicoCityDate(), actor);
-
-    return { settled: settledIds.length, saleIds: settledIds };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
   } finally {
     client.release();
   }
+
+  await recomputeDailyCut(getMexicoCityDate(), actor).catch((error) => console.error("[settleGroup] recomputeDailyCut error:", error.message));
+  return { settled: settledIds.length, saleIds: settledIds };
 }
 
 async function exportDebtorsExcel(actor, filters = {}) {

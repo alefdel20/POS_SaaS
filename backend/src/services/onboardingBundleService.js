@@ -37,7 +37,7 @@ function normalizeSelectionPrice(value) {
   if (value === null || value === "" || !Number.isFinite(numeric) || numeric <= 0) {
     throw new ApiError(400, "Selection price must be greater than zero");
   }
-  if (Math.abs(numeric * 100000 - Math.round(numeric * 100000)) > 1e-9) {
+  if (Math.abs(numeric * 100000 - Math.round(numeric * 100000)) > 1e-3) {
     throw new ApiError(400, "Selection price cannot exceed 5 decimals");
   }
   return Math.round((numeric + Number.EPSILON) * 100000) / 100000;
@@ -69,7 +69,7 @@ function normalizeSelectionStock(value, unit) {
     }
     return numeric;
   }
-  if (Math.abs(numeric * 1000 - Math.round(numeric * 1000)) > 1e-9) {
+  if (Math.abs(numeric * 1000 - Math.round(numeric * 1000)) > 1e-3) {
     throw new ApiError(400, `Selection stock cannot exceed 3 decimals for unit ${unit}`);
   }
   return Math.round((numeric + Number.EPSILON) * 1000) / 1000;

@@ -4,6 +4,7 @@ import { apiRequest } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import type { CompanyProfile, DebtorSuggestion, MedicalPrescription, PrescriptionCheckoutRequest, Product, Sale, SaleDetail, SaleReceipt, Supplier } from "../types";
 import { currency, shortDate, shortDateTime } from "../utils/format";
+import { roundMoney, sumLines } from "../utils/money";
 import { escapeHtml, printHtmlDocument, THERMAL_PRINTABLE_WIDTH_MM, THERMAL_PRINTABLE_LEFT_OFFSET_MM } from "../utils/print";
 import { connectQz, isQzConnected, printTicketViaQz } from "../utils/qzTray";
 import { getPaymentMethodLabel, getSaleTypeLabel, translateErrorMessage } from "../utils/uiLabels";
@@ -141,11 +142,11 @@ function getResolvedSaleUnit(unit?: string | null) {
 }
 
 function hasMoreThanThreeDecimals(value: number) {
-  return Math.abs(value * 1000 - Math.round(value * 1000)) > 1e-9;
+  return Math.abs(value * 1000 - Math.round(value * 1000)) > 1e-3;
 }
 
 function hasMoreThanFiveDecimals(value: number) {
-  return Math.abs(value * 100000 - Math.round(value * 100000)) > 1e-9;
+  return Math.abs(value * 100000 - Math.round(value * 100000)) > 1e-3;
 }
 
 function roundQuantity(value: number) {
@@ -610,21 +611,21 @@ export function SalesPage() {
   const [cartDiscountValue, setCartDiscountValue] = useState("");
 
   const subtotal = useMemo(
-    () => cart.reduce((sum, item) => {
-      if (item.type === "kit") return sum + getKitEffectivePrice(item.kit) * item.quantity;
-      return sum + Number(item.product.effective_price ?? item.product.price) * item.quantity;
-    }, 0),
+    () => sumLines(cart.map((item) => ({
+      price: item.type === "kit" ? getKitEffectivePrice(item.kit) : Number(item.product.effective_price ?? item.product.price),
+      quantity: item.quantity
+    }))),
     [cart]
   );
 
   const cartDiscountAmount = useMemo(() => {
     const val = Number(cartDiscountValue || 0);
-    if (cartDiscountType === "percentage" && val > 0) return Math.round((subtotal * val / 100) * 100) / 100;
-    if (cartDiscountType === "fixed" && val > 0) return Math.min(val, subtotal);
+    if (cartDiscountType === "percentage" && val > 0) return roundMoney(subtotal * val / 100);
+    if (cartDiscountType === "fixed" && val > 0) return roundMoney(Math.min(val, subtotal));
     return 0;
   }, [cartDiscountType, cartDiscountValue, subtotal]);
 
-  const total = useMemo(() => Math.max(0, subtotal - cartDiscountAmount), [subtotal, cartDiscountAmount]);
+  const total = useMemo(() => roundMoney(Math.max(0, subtotal - cartDiscountAmount)), [subtotal, cartDiscountAmount]);
   const invoiceTax = Math.round(((total * 0.16) + Number.EPSILON) * 100) / 100;
   const pendingBalance = Math.max(total - Number(initialPayment || 0), 0);
   const cashReceivedAmount = Number(cashReceived || 0);

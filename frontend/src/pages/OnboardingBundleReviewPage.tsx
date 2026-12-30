@@ -79,7 +79,7 @@ function isValidPrice(value: string) {
   const numeric = Number(value);
   if (value.trim() === "" || !Number.isFinite(numeric) || numeric <= 0) return false;
   // El backend acepta maximo 5 decimales.
-  return Math.abs(numeric * 100000 - Math.round(numeric * 100000)) <= 1e-9;
+  return Math.abs(numeric * 100000 - Math.round(numeric * 100000)) <= 1e-3;
 }
 
 // Stock opcional: vacio es valido. Misma regla que el alta manual y el backend:
@@ -89,7 +89,7 @@ function isValidStock(value: string, unit: string) {
   const numeric = Number(value);
   if (!Number.isFinite(numeric) || numeric < 0) return false;
   if (isIntegerUnit(unit)) return Number.isInteger(numeric);
-  return Math.abs(numeric * 1000 - Math.round(numeric * 1000)) <= 1e-9;
+  return Math.abs(numeric * 1000 - Math.round(numeric * 1000)) <= 1e-3;
 }
 
 // Formatea a 2 decimales al perder foco; si el precio tiene mas precision (hasta 5) no se recorta.

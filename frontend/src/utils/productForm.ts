@@ -26,11 +26,11 @@ export function getResolvedSaleUnit(unit?: string | null) {
 }
 
 export function hasMoreThanThreeDecimals(value: number) {
-  return Math.abs(value * 1000 - Math.round(value * 1000)) > 1e-9;
+  return Math.abs(value * 1000 - Math.round(value * 1000)) > 1e-3;
 }
 
 export function hasMoreThanFiveDecimals(value: number) {
-  return Math.abs(value * 100000 - Math.round(value * 100000)) > 1e-9;
+  return Math.abs(value * 100000 - Math.round(value * 100000)) > 1e-3;
 }
 
 export function normalizeMoneyInput(value: string) {
@@ -284,7 +284,7 @@ export function parseRestockDraftQuantity(value: string, unit?: string | null) {
     return null;
   }
 
-  if (!isIntegerUnit(resolvedUnit) && Math.abs(parsed * 1000 - Math.round(parsed * 1000)) > 1e-9) {
+  if (!isIntegerUnit(resolvedUnit) && Math.abs(parsed * 1000 - Math.round(parsed * 1000)) > 1e-3) {
     return null;
   }
 

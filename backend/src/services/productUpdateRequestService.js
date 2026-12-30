@@ -91,7 +91,7 @@ function normalizeOptionalNumeric(value, label, options = {}) {
   const maxDecimals = Number.isInteger(options.maxDecimals) ? options.maxDecimals : null;
   if (maxDecimals !== null) {
     const multiplier = 10 ** maxDecimals;
-    if (Math.abs(numberValue * multiplier - Math.round(numberValue * multiplier)) > 1e-9) {
+    if (Math.abs(numberValue * multiplier - Math.round(numberValue * multiplier)) > 1e-3) {
       throw new ApiError(400, `${label} exceeds allowed precision`);
     }
   }

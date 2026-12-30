@@ -661,26 +661,24 @@ export function RestaurantOrderPage() {
             </>
           )}
           {userCanMutate && order.status === "open" && (
-            <>
-              <button
-                className="button btn-danger-gradient"
-                type="button"
-                disabled={actionLoading}
-                onClick={handleRequestBill}
-              >
-                {actionLoading ? "..." : "Pedir cuenta"}
-              </button>
-              {(order.items ?? []).length === 0 && (
-                <button
-                  className="button ghost btn-danger-outline"
-                  type="button"
-                  disabled={actionLoading}
-                  onClick={handleCancelOrder}
-                >
-                  Cancelar orden
-                </button>
-              )}
-            </>
+            <button
+              className="button btn-danger-gradient"
+              type="button"
+              disabled={actionLoading}
+              onClick={handleRequestBill}
+            >
+              {actionLoading ? "..." : "Pedir cuenta"}
+            </button>
+          )}
+          {["open", "bill_requested"].includes(order.status) && canMutateOrders(user?.role) && orderTotal === 0 && payments.length === 0 && (
+            <button
+              className="button ghost btn-danger-outline"
+              type="button"
+              disabled={actionLoading}
+              onClick={handleCancelOrder}
+            >
+              Cancelar orden
+            </button>
           )}
         </div>
       </div>

@@ -86,7 +86,8 @@ async function requireAuth(req, res, next) {
 
     next();
   } catch (error) {
-    next(error.statusCode ? error : new ApiError(401, "Sesión expirada"));
+    // Solo el token invalido o vencido es 401: con la base caida la app debe reintentar, no cerrar la sesion.
+    next(error instanceof jwt.JsonWebTokenError ? new ApiError(401, "Sesión expirada") : error);
   }
 }
 
