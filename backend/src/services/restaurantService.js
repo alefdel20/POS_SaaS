@@ -3,6 +3,7 @@ const pool = require("../db/pool");
 const ApiError = require("../utils/ApiError");
 const { getMexicoCityDate, getMexicoCityTime } = require("../utils/timezone");
 const { recomputeDailyCut } = require("./dailyCutService");
+const { saveAuditLog } = require("./auditLogService");
 
 // Roles que sólo operan sus propias órdenes (mesero). El resto ve/opera todo el negocio.
 function isWaiterScoped(role) {
@@ -14,6 +15,67 @@ function assertOrderOwnership(order, actorId, role) {
   if (isWaiterScoped(role) && order.opened_by !== actorId) {
     throw new ApiError(403, "No tienes permiso para operar esta orden");
   }
+}
+
+// Estado de la mesa segun su cuenta abierta mas reciente; NULL si no tiene.
+const OPEN_ORDER_TABLE_STATUS_SQL = `(
+  SELECT CASE o.status WHEN 'open' THEN 'occupied' ELSE 'bill_requested' END
+  FROM restaurant_orders o
+  WHERE o.business_id = t.business_id AND o.table_id = t.id AND o.status IN ('open', 'bill_requested')
+  ORDER BY o.id DESC
+  LIMIT 1)`;
+
+// isBoolean() del controlador tambien deja pasar "false", 0 y "0", y Postgres los toma como FALSE.
+function isTurnedOff(value) {
+  return ["false", "0"].includes(String(value));
+}
+
+async function withTransaction(work) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await work(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Bloquea las mesas antes de revisar: openOrder toma el mismo candado, asi no se abre una cuenta entre la revision y el cambio.
+async function assertNoOpenOrders(client, businessId, { tableId = null, zoneId = null }) {
+  const { rows: tables } = await client.query(
+    `SELECT id FROM restaurant_tables
+     WHERE business_id = $1 AND (id = $2 OR zone_id = $3)
+     ORDER BY id
+     FOR UPDATE`,
+    [businessId, tableId, zoneId]
+  );
+  const { rows } = await client.query(
+    `SELECT o.order_number, t.name AS table_name
+     FROM restaurant_orders o
+     JOIN restaurant_tables t ON t.id = o.table_id
+     WHERE o.business_id = $1 AND o.table_id = ANY($2::int[]) AND o.status IN ('open', 'bill_requested')
+     ORDER BY o.id
+     LIMIT 1`,
+    [businessId, tables.map((table) => table.id)]
+  );
+  if (rows[0]) {
+    throw new ApiError(409, `La mesa ${rows[0].table_name} tiene una cuenta abierta (${rows[0].order_number}). Cóbrala o cancélala primero.`);
+  }
+}
+
+// Al cerrar una cuenta: queda disponible salvo que todavia tenga otra abierta.
+async function releaseTable(client, businessId, tableId) {
+  await client.query(
+    `UPDATE restaurant_tables t
+     SET status = COALESCE(${OPEN_ORDER_TABLE_STATUS_SQL}, 'available'), updated_at = NOW()
+     WHERE t.business_id = $1 AND t.id = $2`,
+    [businessId, tableId]
+  );
 }
 
 // ─── ZONES ───────────────────────────────────────────────────────────────────
@@ -46,26 +108,29 @@ async function createZone(businessId, payload, actorId) {
 
 async function updateZone(businessId, zoneId, payload, actorId) {
   const { name, description, sort_order, is_active } = payload;
-  const { rows } = await pool.query(
-    `UPDATE restaurant_zones
-     SET name        = COALESCE($3, name),
-         description = COALESCE($4, description),
-         sort_order  = COALESCE($5, sort_order),
-         is_active   = COALESCE($6, is_active),
-         updated_at  = NOW()
-     WHERE business_id = $1 AND id = $2
-     RETURNING *`,
-    [
-      businessId,
-      zoneId,
-      name       !== undefined ? name       : null,
-      description !== undefined ? description : null,
-      sort_order  !== undefined ? sort_order  : null,
-      is_active   !== undefined ? is_active   : null
-    ]
-  );
-  if (!rows.length) throw new ApiError(404, "Zone not found");
-  return rows[0];
+  return withTransaction(async (client) => {
+    if (isTurnedOff(is_active)) await assertNoOpenOrders(client, businessId, { zoneId });
+    const { rows } = await client.query(
+      `UPDATE restaurant_zones
+       SET name        = COALESCE($3, name),
+           description = COALESCE($4, description),
+           sort_order  = COALESCE($5, sort_order),
+           is_active   = COALESCE($6, is_active),
+           updated_at  = NOW()
+       WHERE business_id = $1 AND id = $2
+       RETURNING *`,
+      [
+        businessId,
+        zoneId,
+        name       !== undefined ? name       : null,
+        description !== undefined ? description : null,
+        sort_order  !== undefined ? sort_order  : null,
+        is_active   !== undefined ? is_active   : null
+      ]
+    );
+    if (!rows.length) throw new ApiError(404, "Zone not found");
+    return rows[0];
+  });
 }
 
 async function deleteZone(businessId, zoneId) {
@@ -100,6 +165,7 @@ async function getTables(businessId, zoneId) {
 
   const { rows } = await pool.query(
     `SELECT t.*,
+            COALESCE(${OPEN_ORDER_TABLE_STATUS_SQL}, t.status) AS status,
             z.name AS zone_name,
             ro.id             AS current_order_id,
             ro.order_number   AS current_order_number,
@@ -138,6 +204,7 @@ async function getTableMap(businessId, actorId = null, role = null) {
 
   const { rows: tables } = await pool.query(
     `SELECT t.*,
+            COALESCE(${OPEN_ORDER_TABLE_STATUS_SQL}, t.status) AS status,
             ro.id           AS current_order_id,
             ro.order_number AS current_order_number,
             ro.status       AS current_order_status,
@@ -149,7 +216,7 @@ async function getTableMap(businessId, actorId = null, role = null) {
        AND ro.business_id = t.business_id
        AND ro.status IN ('open', 'bill_requested')
        ${openedByFilter}
-     WHERE t.business_id = $1 AND t.is_active = TRUE
+     WHERE t.business_id = $1 AND (t.is_active = TRUE OR ro.id IS NOT NULL)
      ORDER BY t.name ASC`,
     params
   );
@@ -185,30 +252,33 @@ async function createTable(businessId, payload, actorId) {
 
 async function updateTable(businessId, tableId, payload, actorId) {
   const { zone_id, name, capacity, position_x, position_y, is_active } = payload;
-  const { rows } = await pool.query(
-    `UPDATE restaurant_tables
-     SET zone_id    = COALESCE($3, zone_id),
-         name       = COALESCE($4, name),
-         capacity   = COALESCE($5, capacity),
-         position_x = COALESCE($6, position_x),
-         position_y = COALESCE($7, position_y),
-         is_active  = COALESCE($8, is_active),
-         updated_at = NOW()
-     WHERE business_id = $1 AND id = $2
-     RETURNING *`,
-    [
-      businessId,
-      tableId,
-      zone_id    !== undefined ? zone_id    : null,
-      name       !== undefined ? name       : null,
-      capacity   !== undefined ? capacity   : null,
-      position_x !== undefined ? position_x : null,
-      position_y !== undefined ? position_y : null,
-      is_active  !== undefined ? is_active  : null
-    ]
-  );
-  if (!rows.length) throw new ApiError(404, "Table not found");
-  return rows[0];
+  return withTransaction(async (client) => {
+    if (isTurnedOff(is_active)) await assertNoOpenOrders(client, businessId, { tableId });
+    const { rows } = await client.query(
+      `UPDATE restaurant_tables
+       SET zone_id    = COALESCE($3, zone_id),
+           name       = COALESCE($4, name),
+           capacity   = COALESCE($5, capacity),
+           position_x = COALESCE($6, position_x),
+           position_y = COALESCE($7, position_y),
+           is_active  = COALESCE($8, is_active),
+           updated_at = NOW()
+       WHERE business_id = $1 AND id = $2
+       RETURNING *`,
+      [
+        businessId,
+        tableId,
+        zone_id    !== undefined ? zone_id    : null,
+        name       !== undefined ? name       : null,
+        capacity   !== undefined ? capacity   : null,
+        position_x !== undefined ? position_x : null,
+        position_y !== undefined ? position_y : null,
+        is_active  !== undefined ? is_active  : null
+      ]
+    );
+    if (!rows.length) throw new ApiError(404, "Table not found");
+    return rows[0];
+  });
 }
 
 const TABLE_STATUSES = ["available", "occupied", "bill_requested", "reserved", "cleaning"];
@@ -216,15 +286,19 @@ const TABLE_STATUSES = ["available", "occupied", "bill_requested", "reserved", "
 async function updateTableStatus(businessId, tableId, status) {
   if (!TABLE_STATUSES.includes(status)) throw new ApiError(400, "Invalid table status");
 
-  const { rows } = await pool.query(
-    `UPDATE restaurant_tables
-     SET status = $3, updated_at = NOW()
-     WHERE business_id = $1 AND id = $2
-     RETURNING *`,
-    [businessId, tableId, status]
-  );
-  if (!rows.length) throw new ApiError(404, "Table not found");
-  return rows[0];
+  return withTransaction(async (client) => {
+    // Con cuenta abierta el estado lo llevan pedir la cuenta, cobrar y cancelar.
+    if (!["occupied", "bill_requested"].includes(status)) await assertNoOpenOrders(client, businessId, { tableId });
+    const { rows } = await client.query(
+      `UPDATE restaurant_tables
+       SET status = $3, updated_at = NOW()
+       WHERE business_id = $1 AND id = $2
+       RETURNING *`,
+      [businessId, tableId, status]
+    );
+    if (!rows.length) throw new ApiError(404, "Table not found");
+    return rows[0];
+  });
 }
 
 // ─── ORDERS ──────────────────────────────────────────────────────────────────
@@ -364,6 +438,7 @@ async function openOrder(businessId, tableId, payload, actorId) {
     if (!tableRows.length) throw new ApiError(404, "Table not found");
 
     const table = tableRows[0];
+    await assertNoOpenOrders(client, businessId, { tableId });
     if (table.status !== "available") {
       throw new ApiError(400, `Table is not available (current status: ${table.status})`);
     }
@@ -396,17 +471,18 @@ async function openOrder(businessId, tableId, payload, actorId) {
 }
 
 async function addItemsToOrder(businessId, orderId, items, actorId, role = null) {
-  const { rows: orderCheck } = await pool.query(
-    `SELECT id, opened_by FROM restaurant_orders
-     WHERE business_id = $1 AND id = $2 AND status = 'open'`,
-    [businessId, orderId]
-  );
-  if (!orderCheck.length) throw new ApiError(404, "Open order not found");
-  assertOrderOwnership(orderCheck[0], actorId, role);
-
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    // Con candado: no entra un platillo mientras se pide la cuenta, se cobra o se cancela la orden.
+    const { rows: orderCheck } = await client.query(
+      `SELECT id, opened_by FROM restaurant_orders
+       WHERE business_id = $1 AND id = $2 AND status = 'open'
+       FOR UPDATE`,
+      [businessId, orderId]
+    );
+    if (!orderCheck.length) throw new ApiError(404, "Open order not found");
+    assertOrderOwnership(orderCheck[0], actorId, role);
 
     const inserted = [];
     for (const item of items) {
@@ -476,13 +552,14 @@ async function addItemsToOrder(businessId, orderId, items, actorId, role = null)
   }
 }
 
-async function sendItemsToKitchen(businessId, orderId, itemIds) {
+async function sendItemsToKitchen(businessId, orderId, itemIds, actorId, role) {
   const { rows: orderCheck } = await pool.query(
-    `SELECT id FROM restaurant_orders
+    `SELECT id, opened_by FROM restaurant_orders
      WHERE business_id = $1 AND id = $2 AND status = 'open'`,
     [businessId, orderId]
   );
   if (!orderCheck.length) throw new ApiError(404, "Open order not found");
+  assertOrderOwnership(orderCheck[0], actorId, role);
 
   let queryText;
   let params;
@@ -508,22 +585,73 @@ async function sendItemsToKitchen(businessId, orderId, itemIds) {
 
 const ITEM_STATUSES = ["pending", "sent", "preparing", "ready", "served", "cancelled"];
 
-async function updateItemStatus(businessId, itemId, status, actorId) {
+async function updateItemStatus(businessId, orderId, itemId, status, actorId, role) {
   if (!ITEM_STATUSES.includes(status)) throw new ApiError(400, "Invalid item status");
 
   let extraSets = "";
   if (status === "ready")  extraSets += ", prepared_at = NOW()";
   if (status === "served") extraSets += ", served_at = NOW()";
 
-  const { rows } = await pool.query(
-    `UPDATE restaurant_order_items
-     SET status = $3, updated_at = NOW()${extraSets}
-     WHERE business_id = $1 AND id = $2
-     RETURNING *`,
-    [businessId, itemId, status]
-  );
-  if (!rows.length) throw new ApiError(404, "Order item not found");
-  return rows[0];
+  return withTransaction(async (client) => {
+    // Mismo candado que los cobros: el total no cambia mientras se registra un pago.
+    const { rows: orders } = await client.query(
+      `SELECT id, opened_by, status FROM restaurant_orders
+       WHERE business_id = $1 AND id = $2
+       FOR UPDATE`,
+      [businessId, orderId]
+    );
+    if (!orders[0]) throw new ApiError(404, "Order not found");
+    assertOrderOwnership(orders[0], actorId, role);
+
+    const { rows: items } = await client.query(
+      `SELECT * FROM restaurant_order_items
+       WHERE business_id = $1 AND order_id = $2 AND id = $3
+       FOR UPDATE`,
+      [businessId, orderId, itemId]
+    );
+    const item = items[0];
+    if (!item) throw new ApiError(404, "Order item not found");
+    if (item.status === "cancelled") {
+      if (status === "cancelled") return item;
+      throw new ApiError(409, "El platillo ya fue cancelado. Agrégalo de nuevo.");
+    }
+
+    if (status === "cancelled") {
+      if (!["open", "bill_requested"].includes(orders[0].status)) throw new ApiError(409, "La cuenta ya está cerrada");
+      const { rows: sums } = await client.query(
+        `SELECT (SELECT COALESCE(SUM(product_price * quantity), 0) FROM restaurant_order_items
+                 WHERE business_id = $1 AND order_id = $2 AND status != 'cancelled' AND id <> $3) AS remaining,
+                (SELECT COALESCE(SUM(amount), 0) FROM restaurant_payments
+                 WHERE business_id = $1 AND order_id = $2) AS paid`,
+        [businessId, orderId, itemId]
+      );
+      const paid = Number(sums[0].paid);
+      if (paid > Number(sums[0].remaining) + 0.005) {
+        throw new ApiError(409, `Ya hay $${paid.toFixed(2)} pagados y la cuenta quedaría por debajo. Cóbrala completa y registra la devolución del platillo.`);
+      }
+    }
+
+    const { rows } = await client.query(
+      `UPDATE restaurant_order_items
+       SET status = $3, updated_at = NOW()${extraSets}
+       WHERE business_id = $1 AND id = $2
+       RETURNING *`,
+      [businessId, itemId, status]
+    );
+    if (status === "cancelled") {
+      await saveAuditLog({
+        business_id: businessId,
+        usuario_id: actorId,
+        modulo: "restaurant",
+        accion: "cancel_order_item",
+        entidad_tipo: "restaurant_order_item",
+        entidad_id: itemId,
+        detalle_anterior: { status: item.status },
+        detalle_nuevo: { status, order_id: orderId, product_name: item.product_name, product_price: item.product_price, quantity: item.quantity }
+      }, { client });
+    }
+    return rows[0];
+  });
 }
 
 async function requestBill(businessId, orderId, actorId, role = null) {
@@ -637,11 +765,7 @@ async function cancelOrder(businessId, orderId, actorId, role) {
        WHERE business_id = $1 AND id = $2`,
       [businessId, orderId, actorId]
     );
-    await client.query(
-      `UPDATE restaurant_tables SET status = 'available', updated_at = NOW()
-       WHERE business_id = $1 AND id = $2`,
-      [businessId, order.table_id]
-    );
+    await releaseTable(client, businessId, order.table_id);
     await client.query("COMMIT");
     return order.table_id;
   } catch (error) {
@@ -687,10 +811,13 @@ async function closeOrder(businessId, orderId, payments, actorId, role, actor, i
     // Earlier partial (split) payments of this order count too.
     const { rows: priorRows } = await client.query(
       `SELECT COALESCE(SUM(amount), 0) AS paid,
-              COALESCE(SUM(amount) FILTER (WHERE payment_method <> 'cash'), 0) AS non_cash
+              COALESCE(SUM(amount) FILTER (WHERE payment_method <> 'cash'), 0) AS non_cash,
+              (ARRAY_AGG(payment_method ORDER BY id DESC))[1] AS last_method
        FROM restaurant_payments WHERE business_id = $1 AND order_id = $2`,
       [businessId, orderId]
     );
+    // Sin pagos nuevos solo se cierra una cuenta que los pagos parciales ya cubrieron.
+    if (!payments.length && !priorRows[0].last_method) throw new ApiError(400, "La cuenta no tiene pagos registrados");
     const paymentsTotal = Number(priorRows[0].paid) + payments.reduce((sum, p) => sum + Number(p.amount), 0);
     // Card/transfer are charged exactly; only cash may exceed (change), so the cut can take cash = total - non-cash.
     const nonCashTotal = Number(priorRows[0].non_cash) + payments
@@ -740,17 +867,12 @@ async function closeOrder(businessId, orderId, payments, actorId, role, actor, i
       [businessId, orderId, actorId, orderTotal]
     );
 
-    await client.query(
-      `UPDATE restaurant_tables
-       SET status = 'available', updated_at = NOW()
-       WHERE business_id = $1 AND id = $2`,
-      [businessId, order.table_id]
-    );
+    await releaseTable(client, businessId, order.table_id);
 
     // ── Registrar en sales para historial y corte diario ──
     const saleDate = getMexicoCityDate();
     const saleTime = getMexicoCityTime();
-    const primaryPayment = payments[0];
+    const primaryPayment = payments[0] || { payment_method: priorRows[0].last_method };
 
     const { rows: saleRows } = await client.query(
       `INSERT INTO sales (
@@ -898,6 +1020,8 @@ module.exports = {
   requestBill,
   closeOrder,
   cancelOrder,
+  releaseTable,
+  assertOrderOwnership,
   buildPaymentFingerprint,
   findPaymentByIdempotencyKey,
   getKitchenDisplay,

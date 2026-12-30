@@ -53,7 +53,7 @@ const splitPaymentValidation = [
 
 const closeOrderValidation = [
   body("idempotency_key").optional({ values: "falsy" }).isUUID(),
-  body("payments").isArray({ min: 1 }).withMessage("payments must be a non-empty array"),
+  body("payments").isArray().withMessage("payments must be an array"),
   body("payments.*.payment_method").isIn(["cash", "card", "transfer"]).withMessage("payment_method must be cash, card or transfer"),
   body("payments.*.amount").isFloat({ gt: 0 }).withMessage("amount must be a positive number"),
   body("payments.*.tip_amount").optional().isFloat({ min: 0 }),
@@ -167,7 +167,9 @@ const sendItemsToKitchen = asyncHandler(async (req, res) => {
   const sentItems = await restaurantService.sendItemsToKitchen(
     businessId,
     orderId,
-    req.body.item_ids || null
+    req.body.item_ids || null,
+    req.user.id,
+    req.user.role
   );
   if (sentItems.length > 0) {
     try {
@@ -213,9 +215,11 @@ const updateItemStatus = asyncHandler(async (req, res) => {
   const itemId = Number(req.params.itemId);
   const item = await restaurantService.updateItemStatus(
     businessId,
+    Number(req.params.id),
     itemId,
     req.body.status,
-    req.user.id
+    req.user.id,
+    req.user.role
   );
   try {
     const { rows: orderRows } = await pool.query(
@@ -285,12 +289,13 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
 
     // Query 1: bloquear la orden con FOR UPDATE (sin GROUP BY)
     const { rows: orders } = await client.query(
-      `SELECT id, table_id, order_number, status
+      `SELECT id, table_id, order_number, status, opened_by
        FROM restaurant_orders
        WHERE id = $1 AND business_id = $2
        FOR UPDATE`,
       [orderId, businessId]
     );
+    if (orders.length) restaurantService.assertOrderOwnership(orders[0], actorId, req.user.role);
     // Antes de revisar el estado: el primer intento ya pudo cerrar la cuenta.
     const original = orders.length && idempotencyKey
       ? await restaurantService.findPaymentByIdempotencyKey(client, businessId, idempotencyKey, fingerprint)
@@ -349,11 +354,7 @@ const recordSplitPayment = asyncHandler(async (req, res) => {
          WHERE id = $1 AND business_id = $2`,
         [orderId, businessId, actorId, orderTotalVal]
       );
-      await client.query(
-        `UPDATE restaurant_tables SET status = 'available', updated_at = NOW()
-         WHERE business_id = $1 AND id = $2`,
-        [businessId, order.table_id]
-      );
+      await restaurantService.releaseTable(client, businessId, order.table_id);
 
       const saleDate = getMexicoCityDate();
       const saleTime = getMexicoCityTime();

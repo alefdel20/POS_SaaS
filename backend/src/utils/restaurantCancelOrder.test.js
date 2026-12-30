@@ -21,7 +21,7 @@ const status = (code) => (error) => error.statusCode === code;
 test("una cuenta en $0 se cancela y libera la mesa sin borrar la orden", async () => {
   const log = stub();
   assert.equal(await cancelOrder(7, 1, 3, "cajero"), 5);
-  assert.ok(log.some((sql) => /UPDATE restaurant_tables SET status = 'available'/.test(sql)));
+  assert.ok(log.some((sql) => /UPDATE restaurant_tables t\s+SET status = COALESCE/.test(sql)));
   assert.ok(!log.some((sql) => /DELETE/.test(sql)));
   assert.equal(log.at(-1), "COMMIT");
 });

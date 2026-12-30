@@ -312,6 +312,21 @@ export function RestaurantOrderPage() {
     }
   }
 
+  // Los pagos parciales ya cubren lo que queda (se cancelaron platillos): se cierra sin cobrar de nuevo.
+  async function handleCloseCovered() {
+    if (!token || !orderId) return;
+    const refund = Math.round((paidAmount - orderTotal) * 100) / 100;
+    if (refund > 0 && !window.confirm(`Los pagos superan la cuenta. Devuelve ${formatCurrency(refund)} en efectivo al cliente. ¿Cerrar la cuenta?`)) return;
+    setActionLoading(true);
+    try {
+      await apiRequest(`/restaurant/orders/${orderId}/close`, { method: "POST", token, body: JSON.stringify({ payments: [] }) });
+      navigate("/restaurant/map");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error al cerrar la cuenta");
+      setActionLoading(false);
+    }
+  }
+
   // Siempre con la cuenta recien consultada: un pago pudo guardarse aunque aqui se viera un error.
   async function openCharge(mode: "split" | "pay") {
     if (orderTotal === 0) return;
@@ -559,6 +574,7 @@ export function RestaurantOrderPage() {
   const payments = order?.payments ?? [];
   const paidAmount = payments.reduce((sum, payment) => sum + Number(payment.amount), 0);
   const balance = Math.max(Math.round((orderTotal - paidAmount) * 100) / 100, 0);
+  const isCovered = order?.status === "bill_requested" && payments.length > 0 && balance === 0;
   const minDiners = payments.length ? 1 : 2;
 
   const tipAmount = tipMode === "percent"
@@ -640,7 +656,12 @@ export function RestaurantOrderPage() {
               Cuenta pedida
             </span>
           )}
-          {order.status === "bill_requested" && canMutateOrders(user?.role) && (
+          {isCovered && canMutateOrders(user?.role) && (
+            <button className="button btn-pay" type="button" disabled={actionLoading} onClick={handleCloseCovered}>
+              Cerrar cuenta
+            </button>
+          )}
+          {order.status === "bill_requested" && !isCovered && canMutateOrders(user?.role) && (
             <>
               <button
                 className="button btn-surface"

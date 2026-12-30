@@ -74,7 +74,7 @@ export function KdsPage() {
       case "item_updated": {
         const itemId = event.itemId as number;
         const status = event.status as string;
-        if (status === "prepared" || status === "ready" || status === "served") {
+        if (status === "prepared" || status === "ready" || status === "served" || status === "cancelled") {
           setItems((prev) => prev.filter((i) => i.id !== itemId));
         } else {
           setItems((prev) =>
